@@ -6,6 +6,13 @@
 <title>TailSqueeze — quiet coins, before they move</title>
 <meta name="description" content="TailSqueeze watches the 250 biggest coins plus trending long-tail coins for Bollinger squeezes, and explains each setup in plain English. Paper trading only. Built for the CoinGecko x Superteam Long Tail hackathon (Trading track).">
 <link rel="stylesheet" href="styles.css">
+<script>
+  // Theme boot: light terminal by default (v3); Dark Slate restores the
+  // earlier locked scheme. Stored per browser, no server involved.
+  try {
+    document.documentElement.dataset.theme = localStorage.getItem('ts_theme') || 'light';
+  } catch (_) { document.documentElement.dataset.theme = 'light'; }
+</script>
 </head>
 <body>
 <header class="top">
@@ -15,11 +22,14 @@
     <a href="#/stocks">Stocks</a>
     <a href="#/fresh">Fresh</a>
     <a href="#/trades">My paper trades</a>
+    <a href="#/arena">AI Arena</a>
+    <a href="#/strategies">Strategies</a>
     <a href="#/how">How it works</a>
     <a href="#/proof">Proof</a>
     <a href="#" id="settings-btn">Settings</a>
   </nav>
   <div id="wallet-area"></div>
+  <button class="theme-btn" id="theme-btn" title="Switch light / dark theme">◐ Theme</button>
 </header>
 
 <main id="app" aria-live="polite">

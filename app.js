@@ -48,18 +48,85 @@ const state = {
   query: '',
   paper: { pot: CFG.paper.potStartUsd, open: [], closed: [] },
   watchlist: new Set(storeGet('ts_watch_anon', [])),
+  candles: new Map(),     // coinId -> OHLC candles (for AI Mode / Arena signals)
+  ai: { enabled: storeGet('ts_ai_mode', false), lastRun: storeGet('ts_ai_lastrun', null) },
+  arena: null,            // { pots: { 'strategy@interval': { pot, open, closed } } }
+  menu: {},               // arena entry key -> on/off (Strategies menu)
   jupiter: {},             // coinId -> { mint, quote, at, error }
   coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
+  // v3 dashboard — live, labelled feeds. Whale tape rows are REAL trades
+  // from Binance / GeckoTerminal only; an empty or failed feed shows
+  // "paused", never a fabricated row.
+  dash: {
+    sessionStart: nowMs(),
+    featuredId: null,
+    whale: [],             // large trades, newest first (see squeeze.largeTrades)
+    whaleAt: 0,            // last successful poll
+    whalePaused: false,    // true when the last poll failed
+    whalePolling: false,
+  },
 };
 
 function walletKey() { return state.wallet ? state.wallet.address : 'anon'; }
 function paperKey() { return 'ts_paper_' + walletKey(); }
 function watchKey() { return 'ts_watch_' + walletKey(); }
+function arenaKey() { return 'ts_arena_' + walletKey(); }
+
+function arenaEntryKey(strategyId, interval) { return strategyId + '@' + interval; }
+function arenaEntries() {
+  const out = [];
+  for (const s of E.STRATEGIES) for (const iv of CFG.ai.intervals) out.push({ key: arenaEntryKey(s.id, iv), strategy: s, interval: iv });
+  return out;
+}
+/** Which arena entries are switched on. Defaults: 1H all six + 4H Bollinger.
+ *  Short intervals start OFF until the fee backtest says they pass. */
+function menuDefaults() {
+  const d = {};
+  for (const e of arenaEntries()) {
+    const bt = (CFG.ai.backtest[e.strategy.id] || {})[e.interval];
+    const passes = bt && bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30;
+    d[e.key] = e.interval === '1H' || e.interval === '4H' && e.strategy.id === 'bollinger-squeeze' || !!passes;
+  }
+  return d;
+}
+function loadMenu() {
+  state.menu = Object.assign(menuDefaults(), storeGet('ts_strat_menu', {}));
+}
+function saveMenu() { storeSet('ts_strat_menu', state.menu); }
+
+function freshArena() {
+  const pots = {};
+  for (const e of arenaEntries()) pots[e.key] = { pot: CFG.ai.potStartUsd, open: [], closed: [], strategy: e.strategy.id, interval: e.interval };
+  return { pots };
+}
+function loadArena() {
+  const saved = storeGet(arenaKey(), null);
+  state.arena = saved && saved.pots ? saved : freshArena();
+  // Migrate pre-interval pots (keyed by strategy only) into 4H pots,
+  // and add any entry added later.
+  for (const s of E.STRATEGIES) {
+    if (state.arena.pots[s.id] && !state.arena.pots[arenaEntryKey(s.id, '4H')]) {
+      state.arena.pots[arenaEntryKey(s.id, '4H')] = state.arena.pots[s.id];
+    }
+    delete state.arena.pots[s.id];
+  }
+  for (const e of arenaEntries()) {
+    if (!state.arena.pots[e.key]) state.arena.pots[e.key] = { pot: CFG.ai.potStartUsd, open: [], closed: [], strategy: e.strategy.id, interval: e.interval };
+    // Old pots were $100 — top them up to the $1,000 arena size once.
+    if (state.arena.pots[e.key].pot === CFG.paper.potStartUsd && !state.arena.pots[e.key].open.length && !state.arena.pots[e.key].closed.length) {
+      state.arena.pots[e.key].pot = CFG.ai.potStartUsd;
+    }
+  }
+}
+function saveArena() { storeSet(arenaKey(), state.arena); }
+loadArena();
+loadMenu();
 
 function loadPaper() {
   const saved = storeGet(paperKey(), null);
   state.paper = saved || { pot: CFG.paper.potStartUsd, open: [], closed: [] };
   state.watchlist = new Set(storeGet(watchKey(), []));
+  loadArena();
 }
 function savePaper() {
   storeSet(paperKey(), state.paper);
@@ -331,6 +398,7 @@ async function loadSampleSnapshot() {
     state.trending = snap.trending || [];
     for (const [id, ohlc] of Object.entries(snap.ohlc || {})) {
       if (CFG.stableIds.has(id)) continue;
+      state.candles.set(id, ohlc);
       const a = E.analyse(ohlc);
       if (a.ok) upsertCoin(id, a, 'snapshot', 'squeezes');
     }
@@ -342,6 +410,7 @@ async function loadSampleSnapshot() {
       market_cap: m.market_cap ?? null,
     }));
     for (const [id, ohlc] of Object.entries(snap.stocks?.ohlc || {})) {
+      state.candles.set(id, ohlc);
       const a = E.analyse(ohlc);
       if (a.ok) upsertCoin(id, a, 'snapshot', 'stocks');
     }
@@ -387,6 +456,7 @@ async function runLiveScan() {
         }
         const a = E.analyse(candles);
         if (a.ok) upsertCoin(id, a, source);
+        state.candles.set(id, candles);
       } catch (err) {
         state.scan.error = 'Some coins failed to load (' + err.message + '). Showing what scanned so far.';
       }
@@ -436,6 +506,7 @@ async function runStockScan() {
         }
         const a = E.analyse(candles);
         if (a.ok) upsertCoin(id, a, source, 'stocks');
+        state.candles.set(id, candles);
       } catch (err) {
         state.stocksScan.error = 'Some stocks failed to load (' + err.message + '). Showing what scanned so far.';
       }
@@ -555,6 +626,8 @@ async function refreshPrices() {
     updateFrom(state.markets);
     try { updateFrom(await fetchStockMarkets()); } catch (_) { /* stocks refresh is a bonus */ }
     evaluatePaperTrades();
+    evaluateArenaTrades();
+    if (state.ai.enabled) arenaSignalCheck();
     render();
   } catch (_) { /* silent: next refresh retries */ }
 }
@@ -627,6 +700,540 @@ function resetPaperPot() {
   state.paper = { pot: CFG.paper.potStartUsd, open: [], closed: [] };
   savePaper();
   render();
+}
+
+/* ------------------------------------------------------------------ */
+/* AI Mode — one-tap top 5 + Strategy Arena. Paper only, 1x, no real   */
+/* money. The arena is a test to FIND a winner, not a promise of one.  */
+/* ------------------------------------------------------------------ */
+
+/** All Ready squeezes on the Squeezes tab, ignoring the search/filter. */
+function aiCandidates() {
+  return [...state.coins.values()]
+    .filter((c) => c.tab === 'squeezes' && c.analysis)
+    .map((c) => ({ id: c.meta.id, analysis: c.analysis }));
+}
+
+function aiTopPicks() {
+  return E.pickTopReady(aiCandidates(), CFG.ai.topPicks);
+}
+
+/** Why a Ready coin did NOT make the top 5 (shown in the summary). */
+function aiSkippedReasons(picks) {
+  const picked = new Set(picks.map((p) => p.id));
+  const skipped = [];
+  for (const c of aiCandidates()) {
+    const a = c.analysis;
+    if (picked.has(c.id)) continue;
+    if (a.state !== 'ready') continue; // only Ready coins are candidates at all
+    skipped.push({ name: c.meta.name, reason: 'Not in the top 5 tightest coils this scan' });
+  }
+  return skipped;
+}
+
+function showAiConfirm() {
+  const picks = aiTopPicks();
+  if (!picks.length) {
+    alert('No Ready squeezes right now — AI Mode has nothing to pick. Try again after the next scan.');
+    return;
+  }
+  const rows = picks.map((p) => {
+    const c = state.coins.get(p.id);
+    const name = c ? c.meta.name : p.id;
+    const word = p.direction === 'down' ? 'down' : 'up';
+    return `<li><strong>${esc(name)}</strong> — bet ${word}, entry ${E.fmtPrice(p.plan.entry)}, ` +
+      `get out at ${E.fmtPrice(p.plan.stop)} (lose about $1), take profit at ${E.fmtPrice(p.plan.target)} (make about $2)</li>`;
+  }).join('');
+  const alreadyOpen = picks.filter((p) => state.paper.open.some((t) => t.coinId === p.id)).length;
+  $('#modal-title').textContent = 'AI Mode — place all best trades?';
+  $('#modal-body').innerHTML = `
+    <p>AI Mode picked the <strong>${picks.length} tightest Ready squeezes</strong> and will paper-trade all of them at once.
+    Each risks $1 of your $100 play pot — $5 risked in total. Play money only, no real trades.</p>
+    <ul class="ai-list">${rows}</ul>
+    ${alreadyOpen ? `<p class="muted">${alreadyOpen} of these is already open as a paper trade — it will be skipped, not doubled.</p>` : ''}
+    <p class="muted">Every trade has a stop and a target, and closes itself when the live price hits one of them. You can close any of them by hand on My paper trades.</p>`;
+  const confirmBtn = $('#modal-confirm');
+  confirmBtn.textContent = `Place all ${picks.length} paper trades`;
+  confirmBtn.onclick = () => {
+    const summary = placeAiTrades(picks);
+    closeModal();
+    state.ai.lastRun = { at: nowMs(), placed: summary.placed.map((t) => t.name), skipped: summary.skipped };
+    storeSet('ts_ai_lastrun', state.ai.lastRun);
+    render();
+  };
+  $('#modal').classList.add('open');
+}
+
+/** Place the confirmed top picks as paper trades. Returns placed + skipped. */
+function placeAiTrades(picks) {
+  const placed = [], skipped = [];
+  for (const p of picks) {
+    const c = state.coins.get(p.id);
+    const name = c ? c.meta.name : p.id;
+    if (state.paper.open.some((t) => t.coinId === p.id)) {
+      skipped.push({ name, reason: 'Already open — not doubled' });
+      continue;
+    }
+    if (state.paper.open.length >= 10) {
+      skipped.push({ name, reason: '10 open paper trades already — close some first' });
+      continue;
+    }
+    const res = openPaperTrade(p.id, p.direction);
+    if (!res.ok) { skipped.push({ name, reason: res.error }); continue; }
+    res.trade.ai = true;
+    res.trade.strategy = 'bollinger-squeeze';
+    placed.push(res.trade);
+  }
+  savePaper();
+  return { placed, skipped };
+}
+
+/** One arena pot's live stats, with its backtest baseline attached. */
+function arenaStatsById() {
+  const out = {};
+  for (const e of arenaEntries()) {
+    const pot = state.arena.pots[e.key];
+    out[e.key] = { ...E.arenaStats(pot.closed), pot: pot.pot, open: pot.open.length,
+      strategy: e.strategy, interval: e.interval,
+      backtest: (CFG.ai.backtest[e.strategy.id] || {})[e.interval] || null };
+  }
+  return out;
+}
+
+function arenaLeaderId() {
+  const stats = {};
+  for (const e of arenaEntries()) {
+    if (!state.menu[e.key]) continue; // only switched-on entries can lead
+    stats[e.key] = E.arenaStats(state.arena.pots[e.key].closed);
+  }
+  return E.arenaLeader(stats, CFG.ai.leaderMinTrades, CFG.ai.leaderMarginR);
+}
+
+/** Candles for one arena entry: 4H from the CoinGecko scan, everything
+ *  else from Binance public klines (CoinGecko's free feed only gives
+ *  4-hour candles). Short intervals cover the 6 lab coins only. */
+async function intervalCandles(coinId, interval) {
+  if (interval === '4H') return state.candles.get(coinId) || null;
+  const symbol = CFG.ai.intervalCoins[coinId];
+  if (!symbol) return null;
+  const key = 'ts_bin_' + symbol + '_' + interval;
+  const cached = cacheGet(key, CFG.ai.binanceCacheTtlMs);
+  if (cached) return cached;
+  const res = await fetch(`${CFG.ai.binanceBase}/klines?symbol=${symbol}&interval=${interval.toLowerCase()}&limit=200`);
+  if (!res.ok) throw new Error('Binance klines ' + res.status);
+  const rows = await res.json();
+  const candles = rows.map((k) => [k[0], +k[1], +k[2], +k[3], +k[4]]);
+  cacheSet(key, candles);
+  return candles;
+}
+
+/** Open one arena trade for an entry (never more than maxOpen per pot).
+ *  Arena risk is $10 per trade (1% of the $1,000 pot): the engine's plan
+ *  is sized for $1, so scale it x10. Win is +$20, loss is −$10. */
+function arenaOpenTrade(entryKey, coinId, signal) {
+  const pot = state.arena.pots[entryKey];
+  if (!pot || pot.open.length >= CFG.ai.maxOpenPerStrategy) return null;
+  if (pot.open.some((t) => t.coinId === coinId)) return null;
+  const c = state.coins.get(coinId);
+  if (!c) return null;
+  const scale = CFG.ai.riskPerTradeUsd / E.RISK_PER_TRADE_USD;
+  const trade = {
+    id: 'ar-' + entryKey + '-' + nowMs().toString(36) + '-' + Math.floor(Math.random() * 1e4),
+    coinId, symbol: c.meta.symbol, name: c.meta.name,
+    direction: signal.direction, entry: signal.plan.entry, stop: signal.plan.stop,
+    target: signal.plan.target, sizeCoins: signal.plan.sizeCoins * scale,
+    riskUsd: CFG.ai.riskPerTradeUsd, openedAt: nowMs(), status: 'open',
+    strategy: entryKey, reason: signal.reason || '',
+  };
+  pot.open.push(trade);
+  saveArena();
+  return trade;
+}
+
+function arenaCloseTrade(entryKey, trade, exitPrice, reason) {
+  const pot = state.arena.pots[entryKey];
+  trade.status = 'closed';
+  trade.exitPrice = exitPrice;
+  trade.closedAt = nowMs();
+  trade.closeReason = reason;
+  const won = reason === 'target';
+  trade.r = won ? 2 : -1;
+  trade.pnlUsd = trade.r * trade.riskUsd;
+  pot.pot = Math.max(0, +(pot.pot + trade.pnlUsd).toFixed(2));
+  pot.open = pot.open.filter((t) => t.id !== trade.id);
+  pot.closed.unshift(trade);
+  saveArena();
+}
+
+/** Close arena trades whose stop/target was hit at the live price. */
+function evaluateArenaTrades() {
+  for (const e of arenaEntries()) {
+    const pot = state.arena.pots[e.key];
+    for (const t of [...pot.open]) {
+      const c = state.coins.get(t.coinId);
+      const price = c && c.meta.current_price != null ? c.meta.current_price : null;
+      if (price == null) continue;
+      if (t.direction === 'up') {
+        if (price <= t.stop) arenaCloseTrade(e.key, t, price, 'stop');
+        else if (price >= t.target) arenaCloseTrade(e.key, t, price, 'target');
+      } else {
+        if (price >= t.stop) arenaCloseTrade(e.key, t, price, 'stop');
+        else if (price <= t.target) arenaCloseTrade(e.key, t, price, 'target');
+      }
+    }
+  }
+}
+
+/** Run every switched-on strategy x interval over its candles; open a
+ *  paper trade in that entry's own pot when its rules fire. Runs only
+ *  while AI Mode is on. Guarded against overlapping runs. */
+async function arenaSignalCheck() {
+  if (!state.ai.enabled || state.arenaChecking) return;
+  state.arenaChecking = true;
+  try {
+    for (const e of arenaEntries()) {
+      if (!state.menu[e.key]) continue;
+      if (e.interval === '4H') {
+        // 4H uses the full scanned universe, not just the 6 lab coins.
+        for (const [id, candles] of state.candles) {
+          const coin = state.coins.get(id);
+          if (!coin || coin.tab !== 'squeezes') continue;
+          let signal = null;
+          try { signal = E.strategySignal(e.strategy.id, candles); } catch (_) { signal = null; }
+          if (signal && signal.fired) arenaOpenTrade(e.key, id, signal);
+        }
+        continue;
+      }
+      for (const coinId of Object.keys(CFG.ai.intervalCoins)) {
+        let candles = null;
+        try { candles = await intervalCandles(coinId, e.interval); } catch (_) { candles = null; }
+        if (!candles) continue;
+        let signal = null;
+        try { signal = E.strategySignal(e.strategy.id, candles); } catch (_) { signal = null; }
+        if (signal && signal.fired) arenaOpenTrade(e.key, coinId, signal);
+      }
+    }
+  } finally {
+    state.arenaChecking = false;
+  }
+}
+
+function resetArena() {
+  state.arena = freshArena();
+  saveArena();
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* v3 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
+/* endpoint, so large trades come from Binance public REST (lab coins)  */
+/* and GeckoTerminal pool trades (Solana pools). Both free, no key.     */
+/* A failed poll pauses the feed — it never invents a trade.            */
+/* ------------------------------------------------------------------ */
+
+/** One poll of both large-trade sources. Rows are filtered by the
+ *  engine's largeTrades() (min $1,000, deduped, newest first). */
+async function pollWhaleTape() {
+  if (state.dash.whalePolling) return;
+  state.dash.whalePolling = true;
+  const rows = [];
+  let ok = false;
+  // Binance: recent trades for BTC/ETH/SOL. quoteQty is the USD size;
+  // isBuyerMaker=false means the taker bought (aggressive buy).
+  for (const symbol of CFG.whaleTape.binanceSymbols) {
+    try {
+      const res = await fetch(`${CFG.whaleTape.binanceTradesBase}?symbol=${symbol}&limit=20`);
+      if (!res.ok) continue;
+      const trades = await res.json();
+      ok = true;
+      for (const t of trades || []) {
+        rows.push({
+          id: 'bin-' + symbol + '-' + t.id, source: 'Binance · ' + symbol,
+          symbol: symbol.replace('USDT', ''), side: t.isBuyerMaker ? 'sell' : 'buy',
+          usd: parseFloat(t.quoteQty) || 0, price: parseFloat(t.price) || null,
+          wallet: null, at: t.time || null,
+        });
+      }
+    } catch (_) { /* this symbol failed; the other sources still count */ }
+  }
+  // GeckoTerminal: most recent trades of the first Fresh pool (Solana).
+  const pool = state.fresh.pools && state.fresh.pools[0];
+  if (pool && pool.pool_address) {
+    try {
+      const res = await fetch(`${CFG.geckoterminal.base}${CFG.geckoterminal.tradesPath(pool.pool_address)}?page=1`);
+      if (res.ok) {
+        const d = await res.json();
+        ok = true;
+        for (const item of (d.data || [])) {
+          const a = item.attributes || {};
+          rows.push({
+            id: 'gt-' + item.id, source: 'GeckoTerminal · ' + (pool.name || 'Solana pool'),
+            symbol: pool.name || '', side: a.kind === 'sell' ? 'sell' : 'buy',
+            usd: parseFloat(a.volume_in_usd) || 0,
+            price: parseFloat(a.price_to_in_usd) || null,
+            wallet: a.tx_from_address ? a.tx_from_address.slice(0, 4) + '…' + a.tx_from_address.slice(-4) : null,
+            at: a.block_timestamp ? new Date(a.block_timestamp).getTime() : null,
+          });
+        }
+      }
+    } catch (_) { /* pool feed failed; Binance rows still count */ }
+  }
+  if (ok) {
+    const merged = E.largeTrades([...state.dash.whale, ...rows], CFG.whaleTape.largeTradeMinUsd)
+      .slice(0, CFG.whaleTape.maxRows);
+    state.dash.whale = merged;
+    state.dash.whaleAt = nowMs();
+    state.dash.whalePaused = false;
+  } else {
+    state.dash.whalePaused = true; // keep the last real rows, show "paused"
+  }
+  state.dash.whalePolling = false;
+  if ((location.hash || '#/') === '#/') render();
+}
+
+/** Live micro-stats for the 9 agent pills — every number is computed
+ *  from real app state (scan results, feeds, paper trades). */
+function agentStats() {
+  // Squeeze universe only (Squeezes tab) — same count as the funnel.
+  const coins = [...state.coins.values()].filter((c) => c.analysis && c.tab === 'squeezes');
+  const ready = coins.filter((c) => c.analysis.state === 'ready').length;
+  // 24h volume of tradeable coins only — stablecoins excluded, or the
+  // number is mostly Tether/USDC and means nothing.
+  const vol24h = state.markets
+    .filter((m) => !CFG.stableIds.has(m.id))
+    .reduce((s, m) => s + (m.total_volume || 0), 0);
+  const whale = E.whaleTapeStats(state.dash.whale);
+  const pools = state.fresh.pools || [];
+  const liquid = pools.filter((p) => (p.reserve_usd || 0) >= 100000).length;
+  const unknownHolders = pools.filter((p) => !(p.flags && p.flags.holders && p.flags.holders.level !== 'unknown')).length;
+  const arenaOn = arenaEntries().filter((e) => state.menu[e.key]).length;
+  const arenaR = arenaEntries()
+    .filter((e) => state.menu[e.key])
+    .reduce((s, e) => s + E.arenaStats(state.arena.pots[e.key].closed).totalR, 0);
+  return {
+    'squeeze-scout': `${ready} Ready now · ${coins.length} scanned`,
+    'volume-spike': `${E.fmtCompact(vol24h)} traded in 24h`,
+    'whale-exit': `${whale.rows} large trades · ${whale.sells} sells`,
+    'holder-flow': `${unknownHolders} of ${pools.length} pools need a holder check`,
+    'liquidity-gate': `${liquid} of ${pools.length} pools pass $100K pooled`,
+    'fresh-scout': `${pools.length} new pools seen`,
+    'smart-money': `${whale.buys} large buys · ${E.fmtCompact(whale.buyUsd)}`,
+    'sizer': '$1 risked per trade · 1% of pot',
+    'executor': `${state.paper.open.length + state.paper.closed.length} paper trades placed`,
+    _arena: { on: arenaOn, totalR: arenaR },
+  };
+}
+
+/** Featured coin for the dashboard chart: first Ready squeeze, else BTC, else first coin with candles. */
+function featuredCoinId() {
+  const ready = [...state.coins.values()].find((c) => c.analysis && c.analysis.state === 'ready' && c.tab === 'squeezes');
+  if (ready) return ready.meta.id;
+  if (state.coins.get('bitcoin')) return 'bitcoin';
+  const withCandles = [...state.candles.keys()][0];
+  return withCandles || null;
+}
+
+function fmtClock(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = String(Math.floor(s / 3600)).padStart(2, '0');
+  const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+  const sec = String(s % 60).padStart(2, '0');
+  return h + ':' + m + ':' + sec;
+}
+
+function fmtTime(at) {
+  if (!at) return '—';
+  return new Date(at).toLocaleTimeString('en-GB');
+}
+
+/** The v3 dashboard: hero balance, agent constellation, ticker strip,
+ *  featured candlestick chart, live paper feed + whale tape. */
+function dashboardHtml() {
+  const r = trackRecord();
+  const mult = state.paper.pot / CFG.paper.potStartUsd;
+  const funnel = E.dashboardFunnel([...state.coins.values()]
+    .filter((c) => c.tab === 'squeezes').map((c) => c.analysis));
+  const stats = agentStats();
+  const featuredId = featuredCoinId();
+  const featured = featuredId ? state.coins.get(featuredId) : null;
+  const ticker = state.markets
+    .filter((m) => !CFG.stableIds.has(m.id))
+    .slice(0, 8)
+    .map((m) => {
+      const pct = m.price_change_percentage_24h;
+      return `<span class="ticker-chip"><span class="tk-sym">${esc((m.symbol || '').toUpperCase())}</span> ` +
+        `${E.fmtPrice(m.current_price)} ` +
+        (pct == null ? '' : `<span class="${pct >= 0 ? 'up' : 'down'}">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`) +
+        ` <span class="feed-src">CoinGecko</span></span>`;
+    }).join('');
+  const arenaChips = arenaEntries()
+    .filter((e) => state.menu[e.key])
+    .map((e) => {
+      const st = E.arenaStats(state.arena.pots[e.key].closed);
+      return `<span class="strat-chip"><strong>${esc(e.strategy.name)} ${e.interval}</strong> ` +
+        `${st.totalR >= 0 ? '+' : ''}${st.totalR.toFixed(1)}R · ${st.trades} closed</span>`;
+    }).slice(0, 6).join('');
+  const pills = CFG.agents.map((a, i) => {
+    const active = a.id === 'squeeze-scout' || a.id === 'executor';
+    return `<div class="agent-pill ${active ? 'active' : ''}"><div class="ap-name"><span class="ap-icon">${a.icon}</span>${esc(a.name)}</div><div class="ap-stat">${esc(stats[a.id] || a.plain)}</div></div>`;
+  });
+  const orb = `<div class="orb"><div class="orb-name">TailSqueeze</div><div class="orb-balance">$${state.paper.pot.toFixed(2)}</div><div class="orb-status">${state.ai.enabled ? 'AI Mode on · scanning…' : 'AI Mode off · snapshot'}</div></div>`;
+  // Orb sits in the middle cell of the 3x3 grid (5th item, row 2 col 2);
+  // the 9th pill wraps to a fourth row, centred by the grid.
+  const gridCells = [...pills.slice(0, 4), orb, ...pills.slice(4)];
+  const feedRows = paperFeedRows();
+  const whale = state.dash.whale;
+  const whaleRows = whale.map((t) => `
+    <div class="feed-row"><span class="feed-tag ${t.side}">${t.side === 'buy' ? 'BUY' : 'SELL'}</span>
+      <span><strong>${esc(t.symbol || '—')}</strong> ${t.wallet ? esc(t.wallet) : ''}</span>
+      <span class="feed-src">${esc(t.source)}</span>
+      <span class="feed-pnl ${t.side === 'buy' ? 'win' : 'lose'}">${E.fmtUsd(t.usd)}</span></div>`).join('');
+  const whaleStatus = !state.dash.whaleAt && !state.dash.whalePaused
+    ? `<p class="muted">Connecting to Binance + GeckoTerminal…</p>`
+    : state.dash.whalePaused
+    ? `<p class="muted">Whale tape paused — last seen ${fmtTime(state.dash.whaleAt)}. The feed failed to refresh; showing the last real trades, no new rows invented.</p>`
+    : `<p class="muted">Live-ish: Binance + GeckoTerminal, polled every 15s. Only trades of $1,000+ are shown${whale.length ? '; last update ' + fmtTime(state.dash.whaleAt) : '; nothing large yet'}.</p>`;
+  return `
+  <section class="dash-hero" aria-label="Paper balance">
+    <div>
+      <div class="balance-label">Paper balance · play money only</div>
+      <div class="dash-balance">$${state.paper.pot.toFixed(2)} <small>${mult.toFixed(2)}× from $100</small></div>
+      <div class="dash-sub">${r.trades} paper trades · <span class="win">${r.wins}W</span> / <span class="lose">${r.losses}L</span>${r.winRate == null ? '' : ` · ${r.winRate.toFixed(0)}% win rate`} · ${r.totalR >= 0 ? '+' : ''}${r.totalR}R total</div>
+      <div class="funnel" aria-label="Scan funnel">
+        <span class="funnel-step">Scanned <strong>${funnel.scanned}</strong></span><span class="funnel-arrow">→</span>
+        <span class="funnel-step">Filtered <strong>${funnel.filtered}</strong></span><span class="funnel-arrow">→</span>
+        <span class="funnel-step">Picked <strong>${funnel.picked}</strong></span><span class="funnel-arrow">→</span>
+        <span class="funnel-step">Blocked <strong>${funnel.blocked}</strong></span>
+      </div>
+      <div class="active-strats">${arenaChips || '<span class="muted">No strategies switched on — pick some on the Strategies page.</span>'}</div>
+    </div>
+    <div class="dash-clock"><span class="live-dot"></span><span id="dash-clock">${fmtClock(nowMs() - state.dash.sessionStart)}</span> this session<br>
+      <span class="muted">${new Date().toLocaleTimeString('en-GB')} · ${state.ai.enabled ? 'AI Mode on' : 'AI Mode off'} · ${stats._arena.on} strategies active · Arena ${stats._arena.totalR >= 0 ? '+' : ''}${stats._arena.totalR.toFixed(1)}R</span></div>
+  </section>
+  <section class="constellation" aria-label="Agent constellation">
+    <h2>9 agents → one TailSqueeze</h2>
+    <p class="const-sub">Each agent is one real check in this app — squeeze, volume, holders, liquidity, fresh pools, large trades, sizing, execution. No invented agents, no invented numbers.</p>
+    <div class="orb-grid">${gridCells.join('')}</div>
+  </section>
+  <div class="ticker-strip" aria-label="Live prices">${ticker || '<span class="muted">Prices load with the scan — CoinGecko.</span>'}</div>
+  <div class="dash-grid">
+    <section class="chart-card" aria-label="Featured coin chart">
+      <h2>${featured ? esc(featured.meta.name) + ' / USD — featured squeeze' : 'Featured squeeze'}</h2>
+      <p class="muted">${featured ? `${esc(featured.meta.symbol)} · ${E.stateLabel(featured.analysis.state)} · ${E.fmtPrice(featured.analysis.price)} · 4h candles, CoinGecko` : 'Waiting for the scan…'}</p>
+      <canvas id="dash-chart" width="860" height="300" aria-label="Candlestick chart with paper-trade markers"></canvas>
+      <p class="muted">Green BUY markers are where a paper trade opened; red SELL markers where one closed. Chart data: CoinGecko OHLC (snapshot until the live scan replaces it).</p>
+    </section>
+    <section class="feed-card" aria-label="Live paper trade feed">
+      <h2>Live trade feed <span class="muted">· paper</span></h2>
+      ${feedRows || '<p class="muted">No paper trades yet — turn AI Mode on or paper-trade a card.</p>'}
+    </section>
+  </div>
+  <div class="dash-grid">
+    <section class="feed-card" aria-label="Whale tape">
+      <h2>Whale tape — large trades <span class="muted">· $1,000+</span></h2>
+      ${whaleStatus}
+      ${whaleRows || '<p class="muted">No large trades in the current window yet. Binance BTC/ETH/SOL + the first Fresh Solana pool, polled every 15 seconds.</p>'}
+    </section>
+    <section class="feed-card" aria-label="About this dashboard">
+      <h2>What you are looking at</h2>
+      <p class="muted">This dashboard is a <strong>paper-trading terminal</strong>. The balance is play money, the trades are paper, and every number has a source label. Prices and volume: CoinGecko (Pro key when set, free endpoints otherwise). Large trades: Binance public trades + GeckoTerminal pool trades — CoinGecko has no per-trade endpoint, so nothing here pretends otherwise. If a feed fails it says so and shows its last real rows.</p>
+      <p class="muted">The strategies are yours to pick on the <a href="#/strategies">Strategies</a> page — AI Mode only runs what you switched on. The honest scoreboard is on <a href="#/proof">Proof</a>: no strategy here wins 60%+ of trades and makes money. The best honest number is Bollinger at 1H, 40.5% wins, +57.0R in the lab window.</p>
+    </section>
+  </div>`;
+}
+
+/** Paper-trade feed rows (BUY / SELL / SKIP / STOP) from real app state:
+ *  open trades = BUY, closed by target = SELL, closed by stop = STOP,
+ *  AI picks skipped in the last run = SKIP. $ P&L where a trade closed. */
+function paperFeedRows() {
+  const rows = [];
+  for (const t of state.paper.open) {
+    rows.push({ at: t.openedAt, tag: 'buy', label: `${t.name} — bet ${t.direction === 'up' ? 'up' : 'down'} at ${E.fmtPrice(t.entry)}`, pnl: null });
+  }
+  for (const t of state.paper.closed.slice(0, 10)) {
+    const tag = t.closeReason === 'stop' ? 'stop' : t.closeReason === 'target' ? 'sell' : 'sell';
+    const how = t.closeReason === 'target' ? 'hit target' : t.closeReason === 'stop' ? 'hit stop' : 'closed by hand';
+    rows.push({ at: t.closedAt, tag, label: `${t.name} — ${how} at ${E.fmtPrice(t.exitPrice)}`, pnl: t.pnlUsd });
+  }
+  if (state.ai.lastRun) {
+    for (const s of state.ai.lastRun.skipped || []) {
+      rows.push({ at: state.ai.lastRun.at, tag: 'skip', label: `${s.name} — skipped: ${s.reason}`, pnl: null });
+    }
+  }
+  rows.sort((a, b) => (b.at || 0) - (a.at || 0));
+  return rows.slice(0, 12).map((r) => `
+    <div class="feed-row"><span class="feed-tag ${r.tag}">${r.tag.toUpperCase()}</span>
+      <span>${esc(r.label)}</span>
+      ${r.pnl == null ? '' : `<span class="feed-pnl ${r.pnl >= 0 ? 'win' : 'lose'}">${r.pnl >= 0 ? '+' : ''}$${r.pnl.toFixed(2)}</span>`}
+      <span class="feed-src">${fmtTime(r.at)}</span></div>`).join('');
+}
+
+/** Candlestick chart for the featured coin, with BUY/SELL markers from
+ *  real paper trades on that coin. Plain canvas, no library. */
+function drawDashboardChart() {
+  const canvas = $('#dash-chart');
+  if (!canvas) return;
+  const id = featuredCoinId();
+  if (!id) return;
+  const candles = state.candles.get(id);
+  const coin = state.coins.get(id);
+  if (!candles || !coin || !coin.analysis) return;
+  const data = candles.slice(-60);
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height, pad = 44, volH = 36;
+  ctx.clearRect(0, 0, W, H);
+  let lo = Infinity, hi = -Infinity, maxVol = 0;
+  for (const c of data) { lo = Math.min(lo, c[3]); hi = Math.max(hi, c[2]); maxVol = Math.max(maxVol, c[5] || 0); }
+  if (!isFinite(lo) || hi <= lo) return;
+  const cw = (W - 2 * pad) / data.length;
+  const y = (v) => H - pad - volH - ((v - lo) / (hi - lo)) * (H - 2 * pad - volH);
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const gridCol = dark ? '#44403C' : '#E7E5E0';
+  const upCol = '#059669', downCol = '#DC2626';
+  ctx.strokeStyle = gridCol; ctx.lineWidth = 1;
+  for (let g = 0; g <= 3; g++) {
+    const gv = lo + ((hi - lo) * g) / 3;
+    ctx.beginPath(); ctx.moveTo(pad, y(gv)); ctx.lineTo(W - pad, y(gv)); ctx.stroke();
+    ctx.fillStyle = dark ? '#A8A29E' : '#78716C'; ctx.font = '11px system-ui';
+    ctx.fillText(E.fmtPrice(gv), 4, y(gv) + 4);
+  }
+  data.forEach((c, i) => {
+    const x = pad + i * cw + cw / 2;
+    const up = c[4] >= c[1];
+    ctx.strokeStyle = up ? upCol : downCol;
+    ctx.fillStyle = up ? upCol : downCol;
+    ctx.beginPath(); ctx.moveTo(x, y(c[2])); ctx.lineTo(x, y(c[3])); ctx.stroke();
+    const bw = Math.max(2, cw * 0.6);
+    ctx.fillRect(x - bw / 2, y(Math.max(c[1], c[4])), bw, Math.max(1, Math.abs(y(c[1]) - y(c[4]))));
+    if (c[5]) {
+      const vh = (c[5] / (maxVol || 1)) * volH;
+      ctx.globalAlpha = 0.35;
+      ctx.fillRect(x - bw / 2, H - pad - vh, bw, vh);
+      ctx.globalAlpha = 1;
+    }
+  });
+  // BUY / SELL markers from real paper trades on this coin.
+  const trades = [...state.paper.open, ...state.paper.closed].filter((t) => t.coinId === id);
+  for (const t of trades) {
+    const idx = data.findIndex((c) => c[0] >= (t.openedAt || 0));
+    const i = idx === -1 ? data.length - 1 : idx;
+    const x = pad + i * cw + cw / 2;
+    ctx.fillStyle = upCol;
+    ctx.beginPath(); ctx.moveTo(x, y(t.entry) - 14); ctx.lineTo(x - 5, y(t.entry) - 24); ctx.lineTo(x + 5, y(t.entry) - 24); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#FFFFFF'; ctx.font = 'bold 8px system-ui'; ctx.fillText('BUY', x - 9, y(t.entry) - 16);
+    if (t.status === 'closed' && t.exitPrice != null) {
+      ctx.fillStyle = downCol;
+      ctx.beginPath(); ctx.moveTo(x, y(t.exitPrice) + 14); ctx.lineTo(x - 5, y(t.exitPrice) + 24); ctx.lineTo(x + 5, y(t.exitPrice) + 24); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#FFFFFF'; ctx.fillText('SELL', x - 10, y(t.exitPrice) + 22);
+    }
+  }
+  // Last price line.
+  const last = data[data.length - 1][4];
+  ctx.strokeStyle = upCol; ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(pad, y(last)); ctx.lineTo(W - pad, y(last)); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = upCol; ctx.fillRect(W - pad + 2, y(last) - 8, 40, 16);
+  ctx.fillStyle = '#FFFFFF'; ctx.font = '11px system-ui'; ctx.fillText(E.fmtPrice(last), W - pad + 5, y(last) + 4);
 }
 
 /* ------------------------------------------------------------------ */
@@ -738,6 +1345,125 @@ function tabBar(active) {
   </nav>`;
 }
 
+/** AI Mode box on the Squeezes home page. Plain English, no jargon. */
+function aiBoxHtml() {
+  const on = state.ai.enabled;
+  const readyCount = aiCandidates().filter((c) => c.analysis.state === 'ready').length;
+  const last = state.ai.lastRun;
+  const lastHtml = last ? `<p class="ai-summary muted">Last run: ${new Date(last.at).toLocaleTimeString()} — placed ${last.placed.length} trade(s)${last.placed.length ? ' (' + last.placed.map((n) => esc(n)).join(', ') + ')' : ''}${last.skipped.length ? '; skipped ' + last.skipped.length + ' (' + last.skipped.map((s) => esc(s.name) + ': ' + esc(s.reason)).join('; ') + ')' : '; nothing skipped'}.</p>` : '';
+  return `
+  <section class="ai-box ${on ? '' : 'off'}" aria-label="AI Mode">
+    <h2>AI Mode ${on ? '— on' : '— off'}</h2>
+    <p class="muted">Let the app pick the best trades for you. It takes the ${CFG.ai.topPicks} tightest
+    Ready squeezes and paper-trades all of them at once — $1 risked on each, stops and targets
+    already set. It also runs every strategy and interval you switched on side by side in the Arena,
+    each with its own $1,000 play pot ($10 risked per trade). Play money only. Nothing here ever
+    touches a real account.</p>
+    <div class="ai-row">
+      <button class="btn ${on ? 'btn-ghost' : 'btn-primary'} ai-toggle" id="ai-toggle-btn">${on ? 'Turn AI Mode off' : 'Turn AI Mode on'}</button>
+      <button class="btn btn-primary" id="ai-run-btn" ${readyCount ? '' : 'disabled'}>Run all best trades (${readyCount} Ready now)</button>
+      <a class="btn btn-ghost" href="#/arena">See the Arena leaderboard</a>
+      <a class="btn btn-ghost" href="#/strategies">Pick strategies &amp; intervals</a>
+    </div>
+    ${lastHtml}
+  </section>`;
+}
+
+function renderArena() {
+  const stats = arenaStatsById();
+  const leaderKey = arenaLeaderId();
+  const rows = arenaEntries()
+    .filter((e) => state.menu[e.key])
+    .map((e) => ({ e, st: stats[e.key] }))
+    .sort((a, b) => b.st.totalR - a.st.totalR)
+    .map(({ e, st }) => {
+      const isLeader = e.key === leaderKey;
+      const fmtR = (v) => (v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(1) + 'R');
+      const fmtPf = (v) => (v == null ? '—' : v.toFixed(2));
+      const bt = st.backtest;
+      return `<tr class="${isLeader ? 'leader-row' : ''}">
+      <td><strong>${esc(e.strategy.name)}</strong><br><span class="muted">${esc(e.strategy.plain)}</span>
+        ${isLeader ? '<br><span class="leader-badge">Current leader — candidate for live testing</span>' : ''}</td>
+      <td>${e.interval}</td>
+      <td>$${st.pot.toLocaleString('en-US')}<br><span class="muted">${st.trades} closed (${st.open} open)</span></td>
+      <td>${st.winRate == null ? '—' : st.winRate.toFixed(0) + '%'}</td>
+      <td class="${st.totalR >= 0 ? 'win' : 'lose'}"><strong>${fmtR(st.totalR)}</strong></td>
+      <td>${st.expectancy == null ? '—' : (st.expectancy > 0 ? '+' : '') + st.expectancy.toFixed(2) + 'R'}</td>
+      <td>${fmtPf(st.profitFactor)}</td>
+      <td>${bt ? fmtR(bt.totalR) + ' · ' + bt.trades + ' trades' : 'Not backtested'}</td>
+      <td>${bt ? fmtPf(bt.pf) : '—'}</td>
+    </tr>`;
+    }).join('');
+  return `
+  <h1>AI Arena — strategies × intervals, one race</h1>
+  <p class="lede">AI Mode runs the same live coins through every switched-on strategy and interval at once,
+  each with its own <strong>$1,000 play pot</strong> (the $100-to-$1,000 goal). Same rules for everyone:
+  $10 risked per trade (1%), stop 1.5x the usual move, target twice the stop — win +$20, lose −$10.
+  The table is sorted by live total. The backtest column is there so you can compare, not to predict.</p>
+  <p class="muted">AI Mode is currently <strong>${state.ai.enabled ? 'on' : 'off'}</strong>.
+  ${state.ai.enabled ? 'The Arena trades automatically while this page is open and prices refresh.' : 'Turn it on from the Squeezes page to start the race.'}
+  ${leaderKey ? '' : 'No clear leader yet — a leader needs at least ' + CFG.ai.leaderMinTrades + ' closed trades and ' + CFG.ai.leaderMarginR + 'R ahead of second place.'}
+  Switch entries on/off on the <a href="#/strategies">Strategies</a> page.</p>
+  <table class="tbl"><thead><tr><th>Strategy</th><th>Interval</th><th>Pot</th><th>Win rate</th><th>Live total</th><th>Per trade</th><th>Profit factor</th><th>Backtest total</th><th>Backtest PF</th></tr></thead><tbody>${rows}</tbody></table>
+  <h2>How to read this</h2>
+  <ul>
+    <li><strong>Live total</strong> is what matters — it is real paper trades on live prices, since you turned AI Mode on.</li>
+    <li><strong>Backtest total</strong> is history (180 days, Binance candles, fees included). Only Bollinger at 1H won there (+57.0R). RSI lost 108.4R and MACD lost 136.6R — they start the race behind, and may stay there. Short intervals mostly lose to fees — see the Strategies page.</li>
+    <li><strong>“Candidate for live testing” is not a green light.</strong> It means “this one is ahead so far — test it more, on paper, before you ever risk real money.” AI Mode never places, suggests or enables a real trade.</li>
+    <li>Live arena numbers are NOT the backtest numbers: every entry uses the same $10 / 1.5x stop / 2x target sizing here, so the race is fair. The backtest used each strategy's own exits.</li>
+  </ul>
+  <p><button class="btn btn-ghost" id="reset-arena">Reset the Arena (all pots back to $1,000)</button></p>`;
+}
+
+/** Strategies menu: every strategy x interval, each toggleable. */
+function renderStrategies() {
+  const groups = E.STRATEGIES.map((s) => {
+    const rows = CFG.ai.intervals.map((iv) => {
+      const key = arenaEntryKey(s.id, iv);
+      const bt = (CFG.ai.backtest[s.id] || {})[iv];
+      const on = !!state.menu[key];
+      const verdict = !bt ? 'Not backtested yet'
+        : (bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30) ? 'Passed the fee test'
+        : 'Failed the fee test — loses after fees';
+      const btText = bt ? `${bt.totalR > 0 ? '+' : ''}${bt.totalR.toFixed(1)}R · PF ${bt.pf.toFixed(2)} · ${bt.trades} trades` : '—';
+      return `<tr>
+        <td>${iv}</td>
+        <td>${btText}</td>
+        <td class="${bt && bt.totalR > 0 ? 'win' : 'lose'}">${verdict}</td>
+        <td><label class="menu-toggle"><input type="checkbox" data-menu-toggle="${esc(key)}" ${on ? 'checked' : ''}> ${on ? 'On' : 'Off'}</label></td>
+      </tr>`;
+    }).join('');
+    return `<h2>${esc(s.name)} <span class="muted">— ${esc(s.plain)}</span></h2>
+      <table class="tbl"><thead><tr><th>Interval</th><th>Backtest (180 days, fees in)</th><th>Verdict</th><th>Arena</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }).join('');
+  return `
+  <h1>Strategies — pick what the Arena runs</h1>
+  <p class="lede">Every strategy, on every interval. Switch any row on or off — the Arena only runs
+  what is on. Short intervals (1m / 5m / 15m) were backtested first: most lose to fees, because a
+  0.10% round-trip fee is a big slice of a tiny 15-minute stop. Only the rows that passed the fee
+  test start switched on. 1H is the backtest timeframe; 4H is the live CoinGecko scanner.</p>
+  <p class="muted">Backtests: Binance public candles, 2026-06-05 → 2026-12-02 (180 days, HYPE from Sep 24),
+  BTC/ETH/SOL/LINK/HYPE/SUI, 1% risk per trade, 0.05% fee per leg, 1x. Full table in the repo:
+  strategy_lab/results_short_tf.md. A row passes when it makes money after fees (total &gt; 0R),
+  with profit factor above 1 and at least 30 trades.</p>
+  ${groups}
+  <h2>High win-rate candidates — the 60%+ hunt (0 of 32 pass)</h2>
+  <p class="lede">We ran 8 strategy families × 2 payoffs × 2 timeframes looking for a strategy that wins
+  60%+ of trades <em>and</em> makes money (bar: win ≥ 60%, total &gt; 0R, profit factor ≥ 1.15, ≥ 30 trades).
+  <strong>None passed.</strong> The three rows below are the honest answer — shown here, not hidden —
+  and they are <strong>not</strong> switched on in the Arena. Full run: strategy_lab/results_high_winrate.md.</p>
+  <table class="tbl"><thead><tr><th>Candidate</th><th>Trades</th><th>Win rate</th><th>Total</th><th>Profit factor</th><th>Verdict</th></tr></thead><tbody>
+    <tr><td><strong>Bollinger squeeze, TP 0.5R (1h)</strong> — wins most often</td><td>644</td><td><strong>70.5%</strong></td><td class="lose"><strong>−16.9R</strong></td><td>0.91</td><td class="lose">FAILED — the high win-rate trap</td></tr>
+    <tr><td><strong>BB fade, TP 1.0R (4h)</strong> — closest near-miss</td><td>314</td><td>56.1%</td><td class="win">+11.0R</td><td>1.08</td><td class="lose">FAILED the bar (win &lt; 60%, PF &lt; 1.15)</td></tr>
+    <tr><td><strong>Bollinger squeeze, TP 1.0R (1h)</strong> — closest near-miss</td><td>549</td><td>55.0%</td><td class="win">+3.4R</td><td>1.01</td><td class="lose">FAILED the bar (win &lt; 60%, PF &lt; 1.15)</td></tr>
+  </tbody></table>
+  <p class="muted">What would a genuine 60%+ winner need? Lower fees (Bollinger 0.5R already passes fee-free:
+  +33.9R, PF 1.20, 70.7% win — the 0.10% round trip kills it), wider targets on 4h+, or a genuinely
+  different edge (order flow / funding / on-chain), not a 9th price pattern. See the Proof page.</p>
+  <p class="muted">Changing a toggle takes effect on the next Arena check (within a minute while AI Mode is on).
+  Turning a row off does not erase its pot or history — turn it back on to resume it.</p>`;
+}
+
 function renderHome(tab) {
   tab = tab || 'squeezes';
   const isStocks = tab === 'stocks';
@@ -747,6 +1473,7 @@ function renderHome(tab) {
   const scanBtnId = isStocks ? 'scan-stocks-btn' : 'scan-btn';
   return `
   ${tabBar(tab)}
+  ${isStocks ? '' : dashboardHtml()}
   <section class="hero">
     <h1>${isStocks ? 'Quiet stocks, before they move.' : 'Quiet coins, before they move.'}</h1>
     <p class="lede">${isStocks
@@ -754,6 +1481,7 @@ function renderHome(tab) {
       : 'TailSqueeze watches the 250 biggest coins (plus what\'s trending) for the quiet-before-the-move pattern, then tells you in plain English what to do — with play money only. Prices come from CoinGecko.'}</p>
     <div class="pot-chip">Your play pot: <strong>$${state.paper.pot.toFixed(2)}</strong> · ${state.paper.open.length} open paper trade(s)</div>
   </section>
+  ${isStocks ? '' : aiBoxHtml()}
   <section class="toolbar">
     <div class="filters" role="tablist">
       ${['all', 'ready', 'coiling', 'cooling'].map((f) => `
@@ -895,13 +1623,13 @@ function renderTrades() {
   const openRows = state.paper.open.map((t) => {
     const c = state.coins.get(t.coinId);
     const price = c && c.meta.current_price != null ? c.meta.current_price : null;
-    return `<tr><td>${esc(t.name)}</td><td>${t.direction === 'up' ? 'Up' : 'Down'}</td>
+    return `<tr><td>${esc(t.name)}${t.ai ? ' <span class="leader-badge">AI</span>' : ''}</td><td>${t.direction === 'up' ? 'Up' : 'Down'}</td>
       <td>${E.fmtPrice(t.entry)}</td><td>${price != null ? E.fmtPrice(price) : '—'}</td>
       <td>${E.fmtPrice(t.stop)}</td><td>${E.fmtPrice(t.target)}</td>
       <td><button class="btn btn-ghost" data-close-trade="${esc(t.id)}">Close now</button></td></tr>`;
   }).join('');
   const closedRows = state.paper.closed.map((t) => `
-    <tr><td>${esc(t.name)}</td><td>${t.direction === 'up' ? 'Up' : 'Down'}</td>
+    <tr><td>${esc(t.name)}${t.ai ? ' <span class="leader-badge">AI</span>' : ''}</td><td>${t.direction === 'up' ? 'Up' : 'Down'}</td>
     <td>${t.closeReason === 'target' ? 'Hit target' : t.closeReason === 'stop' ? 'Hit stop' : 'Closed by hand'}</td>
     <td class="${t.r > 0 ? 'win' : 'lose'}">${t.r > 0 ? '+' : ''}${t.r}R (${t.pnlUsd > 0 ? '+' : ''}$${t.pnlUsd.toFixed(2)})</td></tr>`).join('');
   return `
@@ -936,44 +1664,98 @@ function renderHow() {
     <li>No real trading, no real money, no leverage. The backtest that inspired this used 1x only.</li>
     <li>No promises. The backtest edge is thin (+0.13R per trade) and it mostly earned in a selloff — see the Proof page.</li>
     <li>No financial advice. This is a hackathon demo and a learning tool.</li>
-  </ul>`;
+  </ul>
+  <h2>AI Mode — let the app pick, then watch the race</h2>
+  <ol class="steps">
+    <li><strong>Turn AI Mode on</strong> (on the Squeezes page). It stays on in this browser until you turn it off.</li>
+    <li><strong>Tap “Run all best trades”.</strong> It shows you the 5 tightest Ready squeezes first — entry, stop and target for each — and only places them when you confirm. Each risks $1 of your $100 play pot.</li>
+    <li><strong>Watch the Arena.</strong> The same live coins run through every strategy and interval you switched on (see the Strategies page), each with its own $1,000 pot — $10 risked per trade, win +$20, lose −$10. The leaderboard shows which one is actually winning on live prices. A strategy only gets called a leader when it is at least 2R ahead with at least 5 closed trades — and even then it is only a candidate for more paper testing, never a signal to trade for real.</li>
+  </ol>`;
 }
 
 function renderProof() {
   return `
   <h1>Proof — the backtest, honestly</h1>
-  <p class="lede">TailSqueeze is built on one backtested idea: the Bollinger squeeze breakout.
-  Here are the real numbers from the strategy lab (1-hour Binance candles, 27 May – 23 Nov 2026,
-  6 coins, 1% risk per trade, 0.05% fee per leg). Nothing is rounded up.</p>
-  <h2>The headline (1x, no leverage)</h2>
-  <table class="tbl"><thead><tr><th>Strategy</th><th>Trades</th><th>Win rate</th><th>Total</th><th>Per trade</th><th>Profit factor</th><th>Max fall</th></tr></thead><tbody>
-    <tr><td><strong>Bollinger squeeze breakout (20, 2.0)</strong></td><td>452</td><td>40.5%</td><td><strong>+57.0R</strong></td><td>+0.13R</td><td>1.20</td><td>12.5%</td></tr>
-    <tr><td>Donchian breakout (20)</td><td>779</td><td>35.7%</td><td>−0.6R</td><td>0.00R</td><td>0.99</td><td>25.1%</td></tr>
-    <tr><td>EMA trend (20/50)</td><td>1,341</td><td>34.9%</td><td>−21.3R</td><td>−0.02R</td><td>0.97</td><td>37.1%</td></tr>
-    <tr><td>RSI mean reversion (14)</td><td>1,462</td><td>50.9%</td><td>−108.4R</td><td>−0.07R</td><td>0.84</td><td>29.9%</td></tr>
-    <tr><td>MACD momentum (12, 26, 9)</td><td>1,098</td><td>29.5%</td><td>−136.6R</td><td>−0.12R</td><td>0.76</td><td>36.0%</td></tr>
+  <p class="lede">No strategy in this app wins 60% of its trades and makes money.
+  We ran 16 high win-rate candidates and 18 short-interval combinations looking for one —
+  and the honest answer is that there is not one to show you. Here is what we found instead.</p>
+
+  <div class="proof-callout"><strong>The high win-rate trap, shown live.</strong>
+  A 70.5% win rate can still lose money. Bollinger squeeze with a tiny 0.5R target won
+  70.5% of its trades (644 trades, 1h) and lost <strong>−16.9R, profit factor 0.91</strong>.
+  Small wins, full-stop losses: the breakeven win rate at a 0.5R target is 66.7% before fees
+  and about 70% after, so the strategy lands just under it and bleeds about −0.03R per trade.
+  A 65% win rate that loses money is worse than a 40% win rate that makes money — it feels
+  good and empties the account slowly.</div>
+
+  <h2>1. The high win-rate run — 0 of 32 pass</h2>
+  <p>8 strategy families × 2 payoffs (TP 0.5R / TP 1.0R) × 2 timeframes (1h / 4h), Binance
+  public candles, 2026-06-05 → 2026-12-02 (180 days, HYPE from Sep 24), BTC/ETH/SOL/LINK/HYPE/SUI,
+  1% risk per trade, 0.05% fee per leg, 1x. The bar, set before the run: win rate ≥ 60% AND
+  total &gt; 0R AND profit factor ≥ 1.15 AND ≥ 30 trades. <strong>None of the 32 passed.</strong></p>
+  <table class="tbl"><thead><tr><th>Candidate</th><th>Trades</th><th>Win rate</th><th>Total</th><th>Per trade</th><th>Profit factor</th><th>Verdict</th></tr></thead><tbody>
+    <tr><td><strong>Bollinger squeeze, TP 0.5R (1h)</strong></td><td>644</td><td><strong>70.5%</strong></td><td><strong>−16.9R</strong></td><td>−0.03R</td><td>0.91</td><td class="lose">Wins most, still loses</td></tr>
+    <tr><td><strong>BB fade, TP 1.0R (4h)</strong></td><td>314</td><td>56.1%</td><td><strong>+11.0R</strong></td><td>+0.04R</td><td>1.08</td><td class="lose">Closest near-miss — fails the bar</td></tr>
+    <tr><td><strong>Bollinger squeeze, TP 1.0R (1h)</strong></td><td>549</td><td>55.0%</td><td><strong>+3.4R</strong></td><td>+0.01R</td><td>1.01</td><td class="lose">Closest near-miss — fails the bar</td></tr>
+    <tr><td>BB fade, TP 0.5R (1h)</td><td>1,399</td><td>64.5%</td><td>−123.2R</td><td>−0.09R</td><td>0.75</td><td class="lose">Fails</td></tr>
+    <tr><td>RSI bounce, TP 0.5R (1h)</td><td>1,815</td><td>66.3%</td><td>−124.3R</td><td>−0.07R</td><td>0.79</td><td class="lose">Fails</td></tr>
+    <tr><td>EMA pullback, TP 0.5R (1h)</td><td>2,121</td><td>64.9%</td><td>−232.9R</td><td>−0.11R</td><td>0.62</td><td class="lose">Fails</td></tr>
+    <tr><td>EMA scalp, TP 0.5R (1h)</td><td>5,178</td><td>64.5%</td><td>−579.9R</td><td>−0.11R</td><td>0.63</td><td class="lose">Fails — worst of the run</td></tr>
   </tbody></table>
-  <p>Only the squeeze won. The other five lost or broke even — including RSI, which won half its trades and still lost 108R, because its wins were small and its losses took the full stop.</p>
-  <h2>Per coin (squeeze only, 1x)</h2>
-  <table class="tbl"><thead><tr><th>Coin</th><th>Trades</th><th>Win rate</th><th>Total</th><th>Per trade</th></tr></thead><tbody>
-    <tr><td>BTC</td><td>80</td><td>43.8%</td><td>+12.5R</td><td>+0.16R</td></tr>
-    <tr><td>LINK</td><td>84</td><td>40.5%</td><td>+11.5R</td><td>+0.14R</td></tr>
-    <tr><td>ETH</td><td>88</td><td>38.6%</td><td>+9.1R</td><td>+0.10R</td></tr>
-    <tr><td>SUI</td><td>86</td><td>38.4%</td><td>+8.2R</td><td>+0.10R</td></tr>
-    <tr><td>SOL</td><td>85</td><td>40.0%</td><td>+8.0R</td><td>+0.09R</td></tr>
-    <tr><td>HYPE</td><td>29</td><td>44.8%</td><td>+7.8R</td><td>+0.27R</td></tr>
+  <p>At TP 0.5R, six families cleared 60% at 1h — and all six lost money (profit factor 0.62–0.91).
+  It is not only the fees: fee-free, BB fade 0.5R 1h is still −20.6R and EMA scalp 0.5R 1h is −108.9R.
+  The one exception proves the point the other way: Bollinger squeeze 0.5R 1h is +33.9R / PF 1.20 / 70.7% win
+  <em>fee-free</em> — it passes all four bars gross — but with the 0.10% round-trip fee it is −16.9R / PF 0.91.
+  The edge is real but smaller than the fee on 1h-sized moves. 4h is uniformly less bad than 1h
+  (losses per trade shrink from −0.07…−0.11R to −0.01…−0.05R) because bigger moves make the fixed fee
+  a smaller fraction of the trade. VWAP was the worst family — even at 0.5R it only won 54–55%.</p>
+
+  <h2>2. The honest winners and near-misses</h2>
+  <table class="tbl"><thead><tr><th>Strategy</th><th>Trades</th><th>Win rate</th><th>Total</th><th>Per trade</th><th>Profit factor</th></tr></thead><tbody>
+    <tr><td><strong>Bollinger squeeze breakout, TP 2R (1h, lab window 27 May – 23 Nov 2026)</strong></td><td>452</td><td>40.5%</td><td><strong>+57.0R</strong></td><td>+0.13R</td><td>1.20</td></tr>
+    <tr><td>Bollinger squeeze breakout, TP 2R (1h, same Jun–Dec window)</td><td>—</td><td>—</td><td><strong>+3.5R</strong></td><td>—</td><td>—</td></tr>
+    <tr><td>BB fade, TP 1.0R (4h)</td><td>314</td><td>56.1%</td><td>+11.0R</td><td>+0.04R</td><td>1.08</td></tr>
+    <tr><td>Bollinger squeeze, TP 1.0R (1h)</td><td>549</td><td>55.0%</td><td>+3.4R</td><td>+0.01R</td><td>1.01</td></tr>
+    <tr><td>Donchian breakout (20, 1h)</td><td>779</td><td>35.7%</td><td>−0.6R</td><td>0.00R</td><td>0.99</td></tr>
+    <tr><td>EMA trend (20/50, 1h)</td><td>1,341</td><td>34.9%</td><td>−21.3R</td><td>−0.02R</td><td>0.97</td></tr>
+    <tr><td>RSI mean reversion (14, 1h)</td><td>1,462</td><td>50.9%</td><td>−108.4R</td><td>−0.07R</td><td>0.84</td></tr>
+    <tr><td>MACD momentum (12, 26, 9, 1h)</td><td>1,098</td><td>29.5%</td><td>−136.6R</td><td>−0.12R</td><td>0.76</td></tr>
   </tbody></table>
-  <p>Positive on all six coins — but HYPE had only 29 trades on 60 days of data, so its +0.27R is the least reliable number here.</p>
+  <p>Only the squeeze won in the lab window — and even that edge faded to +3.5R in the Jun–Dec window.
+  The two near-misses (BB fade 4h, +11.0R; BB squeeze 1.0R, +3.4R) are the most a rule-based strategy
+  honestly gives in this window: 55–56% wins, and only with a 1:1 payoff. Two single-coin cells passed
+  the bar on their own (SUI, BB fade 1.0R 4h: 60 trades, 65.0%, +11.7R, PF 1.53) — 3 cells out of 36,
+  treated as noise, not as proven strategies.</p>
+
+  <h2>3. Short intervals — 0 of 18 pass</h2>
+  <p>1m, 5m and 15m were backtested on the same 180-day window before they were offered in the Strategies
+  menu — all six strategies, all six coins, fees in. <strong>None of the 18 combinations passed.</strong>
+  Bollinger at 15m lost 213.9R; at 1m it lost 3,273.8R across 32,422 trades. EMA at 1m lost 11,322.3R.
+  The closest thing to a pass was Range bounce at 15m: +0.3R, profit factor exactly 1.00 — a coin flip.
+  And it is not only the fees: with fees removed, profit factors were 0.94–1.01, so there is no underlying
+  edge for fees to kill. Short intervals stay switched off in the menu, with their failing numbers shown.
+  Full table: strategy_lab/results_short_tf.md.</p>
+
+  <h2>4. What a genuine 60%+ winner would need</h2>
+  <ul>
+    <li><strong>Lower fees.</strong> Bollinger squeeze 0.5R already passes fee-free (+33.9R, PF 1.20, 70.7% win) — a maker or zero-fee venue would turn the trap into a winner. On a normal 0.10% round trip, it loses.</li>
+    <li><strong>Wider targets on 4h+.</strong> Bigger moves make the fixed fee a smaller fraction of the trade — that is why 4h loses less per trade than 1h across the board.</li>
+    <li><strong>A genuinely different edge.</strong> 8 price-pattern families × 2 payoffs × 2 timeframes all fail, so the 9th price pattern is unlikely to be the one. Order flow, funding, or on-chain data would be a different edge — not another moving-average variant.</li>
+    <li><strong>No grid-searching this window.</strong> Hunting parameters until one passes would be overfitting, and the lab already showed tuned sets fail out of sample (−7.7R, −0.3R). Nothing here was tuned to pass.</li>
+  </ul>
+
   <h2>The caveats (read these before trusting it)</h2>
   <ul>
-    <li><strong>Thin edge:</strong> +0.13R per trade. Fees or slippage could eat much of it. The backtest modelled 0.05% fees but no slippage and no funding rates.</li>
+    <li><strong>Thin edge:</strong> +0.13R per trade in the lab window. Fees or slippage could eat much of it. The backtest modelled 0.05% fees but no slippage and no funding rates.</li>
     <li><strong>Selloff-regime edge:</strong> walk-forward out-of-sample was +33.2R over 293 trades (+0.11R, profit factor 1.19) — but <em>all</em> of it came from the selloff fold (+37.5R). In the rally fold it lost −9.0R; in the grind it made +4.6R. Expect it to earn in volatile/down markets and bleed slowly in calm/up markets.</li>
-    <li><strong>Narrow pocket:</strong> the edge lives at Bollinger 20 and a 1.5x ATR stop. Changing the period to 15 or 25, or the stop to 2.0x ATR, flips the backtest negative. The tuned parameter sets failed out of sample (−7.7R, −0.3R) — so this app uses the plain baseline, never the "best" tuned set.</li>
+    <li><strong>Narrow pocket:</strong> the edge lives at Bollinger 20 and a 1.5x ATR stop. Changing the period to 15 or 25, or the stop to 2.0x ATR, flips the backtest negative.</li>
     <li><strong>One window:</strong> a single 180-day window, dominated by the Oct–Nov 2026 selloff. A second, calmer window would be needed to confirm the regime read.</li>
     <li><strong>Different timeframe live:</strong> the backtest used 1-hour candles; this app scans 4-hour CoinGecko candles (free /ohlc gives 180 of them over 30 days). Same formula, different clock — the live numbers are not the backtest numbers.</li>
     <li><strong>Leverage multiplies the pain too:</strong> at 3x the same strategy made +171R but with a 33.5% max fall; at 5x, +285R with a 50.1% fall. This app stays at 1x.</li>
   </ul>
-  <p class="muted">Sources in the repo: strategy_lab/results.md and walkforward.md (backtest code: backtest.py, walkforward.py). The live app's own paper-trade record is on the My paper trades page — that is the forward test.</p>`;
+  <p class="muted">Sources in the repo: strategy_lab/results.md and walkforward.md (lab), results_high_winrate.md (the 60%+ run) and results_short_tf.md (short intervals). The live app's own paper-trade record is on the My paper trades page — that is the forward test.</p>
+  <h2>AI Mode — what it tests</h2>
+  <p>AI Mode does not claim to know the winner. It runs the same live coins through every switched-on strategy and interval, each with its own $1,000 paper pot and the same $10 risk / 1.5x stop / 2x target sizing, and keeps score on the Arena page. In the backtest only Bollinger at 1H won (+57.0R); RSI (−108.4R) and MACD (−136.6R) lost badly. The Arena exists to find out whether that holds up on live prices — with play money, at 1x, and with no path to a real trade anywhere in the app.</p>`;
 }
 
 function walletHtml() {
@@ -1075,7 +1857,10 @@ function showSettings() {
   $('#modal').classList.add('open');
 }
 
-function closeModal() { $('#modal').classList.remove('open'); }
+function closeModal() {
+  $('#modal').classList.remove('open');
+  $('#modal-confirm').textContent = 'Confirm paper trade';
+}
 
 /* ------------------------------------------------------------------ */
 /* router + events                                                     */
@@ -1084,6 +1869,9 @@ function render() {
   const app = $('#app');
   const hash = location.hash || '#/';
   $('#wallet-area').innerHTML = walletHtml();
+  const themeBtn = $('#theme-btn');
+  if (themeBtn) themeBtn.textContent = (document.documentElement.dataset.theme === 'dark' ? '☀ Light' : '◐ Dark') + ' theme';
+  app.classList.toggle('dash', hash === '#/' || hash === '');
   if (hash.startsWith('#/coin/')) {
     app.innerHTML = renderCoin(decodeURIComponent(hash.slice(7)));
     drawChart();
@@ -1100,9 +1888,11 @@ function render() {
     app.innerHTML = renderFresh();
     ensureFreshLive();
   } else if (hash === '#/trades') app.innerHTML = renderTrades();
+  else if (hash === '#/arena') app.innerHTML = renderArena();
+  else if (hash === '#/strategies') app.innerHTML = renderStrategies();
   else if (hash === '#/how') app.innerHTML = renderHow();
   else if (hash === '#/proof') app.innerHTML = renderProof();
-  else { state.lastTab = 'squeezes'; app.innerHTML = renderHome('squeezes'); }
+  else { state.lastTab = 'squeezes'; app.innerHTML = renderHome('squeezes'); drawDashboardChart(); }
   const search = $('#search');
   if (search) {
     search.addEventListener('input', (e) => { state.query = e.target.value; render(); const s = $('#search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); });
@@ -1110,8 +1900,15 @@ function render() {
 }
 
 document.addEventListener('click', async (e) => {
-  const t = e.target.closest('[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#settings-btn,#modal-close');
+  const t = e.target.closest('[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#theme-btn');
   if (!t) return;
+  if (t.id === 'theme-btn') {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('ts_theme', next); } catch (_) { /* private mode */ }
+    render();
+    return;
+  }
   if (t.dataset.filter) { state.filter = t.dataset.filter; render(); }
   else if (t.dataset.recheckPool) {
     const pool = state.fresh.pools.find((p) => p.mint === t.dataset.recheckPool);
@@ -1143,8 +1940,21 @@ document.addEventListener('click', async (e) => {
   } else if (t.id === 'demo-btn') { connectDemo(); render(); }
   else if (t.id === 'disconnect-btn') disconnectWallet();
   else if (t.id === 'reset-pot') { if (confirm('Reset your play pot to $100 and clear all paper-trade history?')) resetPaperPot(); }
+  else if (t.id === 'reset-arena') { if (confirm('Reset the Arena? All strategy x interval pots go back to $1,000 and their history is cleared.')) resetArena(); }
+  else if (t.id === 'ai-toggle-btn') {
+    state.ai.enabled = !state.ai.enabled;
+    storeSet('ts_ai_mode', state.ai.enabled);
+    if (state.ai.enabled) arenaSignalCheck();
+    render();
+  } else if (t.id === 'ai-run-btn') showAiConfirm();
   else if (t.id === 'settings-btn') showSettings();
   else if (t.id === 'modal-close') closeModal();
+});
+document.addEventListener('change', (e) => {
+  const t = e.target.closest('[data-menu-toggle]');
+  if (!t) return;
+  state.menu[t.dataset.menuToggle] = t.checked;
+  saveMenu();
 });
 document.addEventListener('click', (e) => {
   if (e.target.id === 'clear-cache') {
@@ -1165,7 +1975,16 @@ async function init() {
   // Build order: squeezes first, then stocks in the background.
   // Fresh is snapshot-first; its live flag re-checks run on tab open.
   await runLiveScan();
+  if (state.ai.enabled) arenaSignalCheck();
   runStockScan();
   setInterval(refreshPrices, CFG.scan.priceRefreshMs);
+  // v3 dashboard: whale tape (Binance + GeckoTerminal, real trades only)
+  // and a 1-second session clock that updates in place, no re-render.
+  pollWhaleTape();
+  setInterval(pollWhaleTape, CFG.whaleTape.pollMs);
+  setInterval(() => {
+    const el = $('#dash-clock');
+    if (el) el.textContent = fmtClock(nowMs() - state.dash.sessionStart);
+  }, 1000);
 }
 document.addEventListener('DOMContentLoaded', init);
