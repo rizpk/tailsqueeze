@@ -73,58 +73,8 @@ window.TailSqueezeConfig = {
   geckoterminal: {
     base: 'https://api.geckoterminal.com/api/v2',
     network: 'solana',
-    // Large-trade feed (verified live Dec 2): GET /networks/solana/pools/{address}/trades
-    // returns the most recent trades with volume_in_usd, kind (buy/sell), wallet.
-    // Poll, filter by USD volume, label the source. Never fabricate a row.
-    tradesPath: (poolAddress) => `/networks/solana/pools/${poolAddress}/trades`,
   },
   solanaRpc: 'https://api.mainnet-beta.solana.com',
-
-  // Live dashboard (v3) — large-trade / whale tape feeds.
-  // CoinGecko Pro has NO per-trade endpoint, so large trades come from
-  // the two sources that do have one (both free, no key, verified live):
-  //   Binance public REST for the 6 lab coins (quoteQty = USD size,
-  //   isBuyerMaker=false means the taker bought);
-  //   GeckoTerminal for Solana pools (volume_in_usd, kind buy/sell).
-  // Every row is labelled with its source. A failed poll pauses the
-  // feed ("feed paused — last seen …") and never invents trades.
-  whaleTape: {
-    binanceTradesBase: 'https://data-api.binance.vision/api/v3/trades',
-    binanceSymbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
-    largeTradeMinUsd: 1000,   // rows below this are not "large"
-    whaleMinUsd: 10000,       // rows at/above this count as whale trades
-    pollMs: 15000,
-    maxRows: 30,
-  },
-
-  // Agent constellation (v3 dashboard) — OUR nine checks, not anyone
-  // else's agent count. Each pill shows a live micro-stat computed
-  // from real app state (see app.js agentStats()). Never "34 agents".
-  agents: [
-    { id: 'squeeze-scout', name: 'Squeeze Scout', plain: 'Finds the coils', icon: '◉' },
-    { id: 'volume-spike', name: 'Volume Spike', plain: 'Watches 24h volume', icon: '▮' },
-    { id: 'whale-exit', name: 'Whale Exit', plain: 'Tracks large trades', icon: '↘' },
-    { id: 'holder-flow', name: 'Holder Flow', plain: 'Top-10 holder share', icon: '⚑' },
-    { id: 'liquidity-gate', name: 'Liquidity Gate', plain: 'Blocks thin pools', icon: '◆' },
-    { id: 'fresh-scout', name: 'Fresh Scout', plain: 'Sees new Solana pools', icon: '◎' },
-    { id: 'smart-money', name: 'Smart Money', plain: 'Counts large buys', icon: '⬢' },
-    { id: 'sizer', name: 'Sizer', plain: 'Risks $1 per trade', icon: '▤' },
-    { id: 'executor', name: 'Executor', plain: 'Places paper trades', icon: '⚡' },
-  ],
-
-  // High win-rate run (results_high_winrate.md, Binance 1h/4h, 180 days,
-  // 6 coins, fees on, 1% risk). Verdict: 0 of 32 pass. These numbers are
-  // copied EXACTLY into the Proof page and the Strategies menu — no
-  // rounding into a better story.
-  highWinrate: {
-    bar: { winRate: 60, totalR: 0, pf: 1.15, minTrades: 30 },
-    trap: { name: 'Bollinger squeeze, TP 0.5R (1h)', trades: 644, winRate: 70.5, totalR: -16.9, expR: -0.026, pf: 0.91 },
-    trapFeeFree: { name: 'Bollinger squeeze, TP 0.5R (1h, fees removed)', trades: 644, winRate: 70.7, totalR: 33.9, pf: 1.20 },
-    nearMiss1: { name: 'Bollinger squeeze, TP 1.0R (1h)', trades: 549, winRate: 55.0, totalR: 3.4, expR: 0.006, pf: 1.01 },
-    nearMiss2: { name: 'BB fade, TP 1.0R (4h)', trades: 314, winRate: 56.1, totalR: 11.0, expR: 0.035, pf: 1.08 },
-    labWinner: { name: 'Bollinger squeeze, TP 2R (1h, lab window)', trades: 452, winRate: 40.5, totalR: 57.0, expR: 0.13, pf: 1.20 },
-    labWinnerSameWindow: { name: 'Bollinger squeeze, TP 2R (1h, Jun–Dec window)', trades: null, winRate: null, totalR: 3.5, expR: null, pf: null },
-  },
 
   paper: {
     potStartUsd: 100,

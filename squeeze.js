@@ -583,60 +583,6 @@
     return top.id;
   }
 
-  /* ------------------------------------------------------------------ */
-  /* v3 dashboard — pure functions (no DOM, no network).                */
-  /*                                                                     */
-  /* largeTrades: the whale-tape filter. It can only REMOVE rows — it   */
-  /* never invents one. Empty feed in => empty list out. A row is kept  */
-  /* only if it has a real numeric USD size at/above the threshold, a  */
-  /* known side (buy/sell), and a source label. Duplicates (same        */
-  /* source + trade id) collapse to one. Rows are newest first.         */
-  /* ------------------------------------------------------------------ */
-  function largeTrades(rows, minUsd) {
-    const seen = new Set();
-    const out = [];
-    for (const r of rows || []) {
-      if (!r || typeof r.usd !== 'number' || !isFinite(r.usd)) continue;
-      if (r.usd < minUsd) continue;
-      if (r.side !== 'buy' && r.side !== 'sell') continue;
-      if (!r.source || !r.id) continue;
-      const key = r.source + '|' + r.id;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ id: r.id, source: r.source, symbol: r.symbol || '', side: r.side,
-        usd: r.usd, price: typeof r.price === 'number' ? r.price : null,
-        wallet: r.wallet || null, at: typeof r.at === 'number' ? r.at : null });
-    }
-    out.sort((a, b) => (b.at || 0) - (a.at || 0));
-    return out;
-  }
-
-  /** Scan funnel from analysed coins: scanned -> filtered (coiling or
-   *  ready) -> picked (ready) -> blocked (cooling off). Counts only. */
-  function dashboardFunnel(analyses) {
-    const f = { scanned: 0, filtered: 0, picked: 0, blocked: 0 };
-    for (const a of analyses || []) {
-      if (!a || !a.ok) continue;
-      f.scanned++;
-      if (a.state === 'ready') { f.filtered++; f.picked++; }
-      else if (a.state === 'coiling') { f.filtered++; }
-      else if (a.state === 'cooling') { f.blocked++; }
-    }
-    return f;
-  }
-
-  /** Whale-tape summary over already-filtered large trades. */
-  function whaleTapeStats(trades) {
-    const list = trades || [];
-    let buyUsd = 0, sellUsd = 0, buys = 0, sells = 0, largest = null;
-    for (const t of list) {
-      if (t.side === 'buy') { buys++; buyUsd += t.usd; }
-      else if (t.side === 'sell') { sells++; sellUsd += t.usd; }
-      if (!largest || t.usd > largest.usd) largest = t;
-    }
-    return { rows: list.length, buys, sells, buyUsd, sellUsd, largest };
-  }
-
   return {
     BB_PERIOD, BB_MULT, SQUEEZE_WINDOW, SQUEEZE_PCT, ATR_PERIOD,
     SL_ATR, TP_MULT, RISK_PER_TRADE_USD, MIN_CANDLES,
@@ -644,6 +590,5 @@
     analyse, stateLabel, stateBlurb, fmtPrice, fmtUsd, fmtCompact, freshFlags,
     STRATEGIES, emaSeries, rsiSeries, adxSeries, arenaPlan, planIsValid,
     strategySignal, pickTopReady, arenaStats, arenaLeader,
-    largeTrades, dashboardFunnel, whaleTapeStats,
   };
 });

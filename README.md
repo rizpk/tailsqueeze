@@ -28,40 +28,6 @@ python3 -m http.server 8137
 No build step, no npm install, no Rust. Static files only — deploy by
 dragging this folder into Netlify Drop, or `vercel` as a static site.
 
-## v3 dashboard — a live AI-agent terminal (added Dec 2, evening)
-
-The home page is now a live dashboard (light terminal by default, Dark Slate
-toggle in the header restores the earlier locked scheme):
-
-- **Hero:** paper balance ($100 pot) with multiplier (× from $100) and win/loss
-  record, live session clock, and a scan funnel that counts up —
-  scanned → filtered → picked → blocked — from the real scan.
-- **Agent constellation:** a central TailSqueeze orb with **9 named agents**
-  around it, each with a live micro-stat computed from real app state:
-  Squeeze Scout (Ready count), Volume Spike (24h volume, stablecoins
-  excluded), Whale Exit (large sells), Holder Flow, Liquidity Gate, Fresh
-  Scout, Smart Money (large buys), Sizer ($1 risked), Executor (paper
-  trades placed). Nine checks, not anyone else's agent count.
-- **Ticker strip:** top coins with live price + 24h % from CoinGecko.
-- **Featured chart:** candlestick chart (CoinGecko OHLC) for the first Ready
-  coin, with green BUY markers where a paper trade opened and red SELL
-  markers where one closed.
-- **Live trade feed:** BUY / SELL / SKIP / STOP rows from real paper trades,
-  with $ P&L where a trade closed.
-- **Whale tape — large trades ($1,000+):** CoinGecko Pro has **no**
-  per-trade endpoint, so large trades come from Binance public REST
-  (BTC/ETH/SOL, `quoteQty` = USD size) and GeckoTerminal pool trades
-  (`volume_in_usd`, buy/sell, wallet), polled every 15s, every row labelled
-  with its source. A failed poll pauses the feed ("feed paused — last seen
-  …") and shows the last real rows; an empty feed shows nothing, never a
-  fabricated row. Tested: `largeTrades()` drops below-threshold, duplicate,
-  sourceless and size-less rows.
-- **Theme:** light terminal by default; the ◐/☀ button switches to Dark
-  Slate & Mint and remembers the choice in the browser.
-- **Strategy selection:** AI Mode and the Arena run only the strategies you
-  switched on in the Strategies menu; the dashboard shows the active
-  strategies and their live paper P&L.
-
 ## AI Mode — let the app pick, then watch the race (added Dec 2, evening)
 
 AI Mode is off by default. Turn it on from the Squeezes home page.
@@ -114,22 +80,22 @@ On the $100 paper pot that is $1 risked: wrong ≈ −$1 (−1R), right ≈ +$2 
 
 Backtest (strategy lab, 1h Binance candles, 27 May – 23 Nov 2026, 6 coins,
 452 trades): **+57.0R, profit factor 1.20, +0.13R/trade, win rate 40.5%** —
-the only winning strategy of six tested. **No strategy wins 60%+ and makes
-money** — the high win-rate run (16 candidates, 1h/4h) found 0 of 32 passing;
-the closest thing to a high win rate is the trap: Bollinger TP 0.5R wins
-70.5% and loses −16.9R. The **Proof** page now leads with the trap, the
-near-misses (BB fade 4h 56.1% / +11.0R; BB squeeze 1.0R 55.0% / +3.4R),
-the 0-of-18 short intervals, and what a genuine 60%+ winner would need.
-See `~/workspace/crypto/strategy_lab/results_high_winrate.md`.
+the only winning strategy of six tested. The **Proof** page in the app shows
+the full table plus the caveats: thin edge, all out-of-sample profit came
+from the selloff fold (rally fold −9.0R), narrow parameter pocket
+(Bollinger 20 + 1.5× ATR stop are load-bearing), single 180-day window,
+no slippage/funding modelled. Live the app scans **4h** CoinGecko candles
+(free `/ohlc` gives 180 of them over 30 days) — same formula, different
+clock. See `~/workspace/crypto/strategy_lab/results.md`.
 
 ## Data sources (all reads, no keys required unless noted)
 
 | Source | Used for | Endpoints |
 |---|---|---|
 | **CoinGecko** (market data — the hackathon's API) | Everything price-related | `GET /coins/markets` (top 250 by volume; `category=xstocks-ecosystem` for Stocks), `GET /search/trending`, `GET /coins/{id}/ohlc?days=30` (180 × 4h candles), `GET /coins/{id}` (Solana mint + info), `GET /coins/{id}/market_chart` (fallback history) |
-| **Binance public data** (no key) | Short-interval candles for the Arena (1m / 5m / 15m / 1H) — CoinGecko's free `/ohlc` only gives 4h candles. 6 lab coins only. **Whale tape: recent trades for BTC/ETH/SOL** (`quoteQty` = USD size, `isBuyerMaker=false` = taker bought) — the large-trade feed, $1,000+ only. | `GET https://data-api.binance.vision/api/v3/klines?symbol=…&interval=…&limit=200`, `GET https://data-api.binance.vision/api/v3/trades?symbol=…&limit=20` |
-| **GeckoTerminal** | Fresh: new Solana pools + pooled liquidity. **Whale tape: recent trades of the first Fresh pool** (`volume_in_usd`, buy/sell, wallet). | `GET /networks/solana/new_pools`, `GET /networks/solana/tokens/{mint}`, `GET /networks/solana/pools/{address}/trades` |
+| **Binance public data** (no key) | Short-interval candles for the Arena (1m / 5m / 15m / 1H) — CoinGecko's free `/ohlc` only gives 4h candles. 6 lab coins only. | `GET https://data-api.binance.vision/api/v3/klines?symbol=…&interval=…&limit=200` |
 | **Jupiter** | Read-only swap preview (0.1 SOL → token/USDC). No execution, no signing. | `GET https://api.jup.ag/swap/v1/quote` (primary; v6 kept as fallback), `GET https://tokens.jup.ag/token/{mint}` (decimals) |
+| **GeckoTerminal** | Fresh: new Solana pools + pooled liquidity | `GET /networks/solana/new_pools`, `GET /networks/solana/tokens/{mint}` |
 | **Solana RPC** | Fresh: top-10 holder share | `POST https://api.mainnet-beta.solana.com` — `getTokenLargestAccounts` |
 | **Phantom** | Wallet connect (Wallet Adapter first, injected provider fallback, demo mode fallback). Watchlist + paper trades are stored per wallet, in the browser only. | — |
 
@@ -142,30 +108,26 @@ in Settings (stored in the browser only, sent only to CoinGecko).
 `x-cg-pro-api-key`** (a Pro key on the public host returns error 10010).
 Never commit a key — see `.env.example`.
 
-## Colour scheme (v3 — light by default, Dark Slate toggle)
+## Colour scheme (locked Dec 2)
 
-**Light terminal (default):** page `#F7F6F3`, card `#FFFFFF`, border `#E7E5E0`,
-text `#1C1917`, muted `#78716C`, accent teal `#0D9488`, success `#059669`,
-danger `#DC2626`, warning `#B45309`. **Dark Slate & Mint (toggle):** page
-`#1C1917`, deep `#0C0A09`, card `#292524`, border `#44403C`, text `#FAFAF9`,
-muted `#A8A29E`, accent mint `#2DD4BF`, success `#34D399`, danger `#F87171`,
-warning `#FBBF24`. Large readable text, high contrast.
+**Dark Slate & Mint, dark mode only.** Page `#1C1917`, deep `#0C0A09`,
+card `#292524`, border `#44403C`, text `#FAFAF9`, muted `#A8A29E`,
+accent mint `#2DD4BF` (dark text `#0C0A09` on mint), success `#34D399`,
+danger `#F87171`, warning `#FBBF24`. Large readable text, high contrast.
 
 ## Files
 
 ```
-index.html            shell + nav (3 tabs + trades/how/proof/settings) + theme boot
-app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v3 dashboard + whale tape
-squeeze.js            pure engine: Bollinger squeeze + freshFlags + largeTrades/funnel/whale stats (Node + browser)
-config.js             endpoints, thresholds, no secrets; agents, whale tape, high-winrate numbers
-styles.css            Light terminal (default) + Dark Slate & Mint toggle
+index.html            shell + nav (3 tabs + trades/how/proof/settings)
+app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI
+squeeze.js            pure engine: Bollinger squeeze + freshFlags (Node + browser)
+config.js             endpoints, thresholds, no secrets
+styles.css            Dark Slate & Mint
 sample-data.json      real Dec 2 snapshot: 32 coin OHLC + 12 stock OHLC,
                       top-30 markets, 15 trending, 10 fresh pools + flags
 tests/
   engine-test.js      node tests/engine-test.js  → ENGINE TEST OK
   ai-mode-test.js     node tests/ai-mode-test.js → AI MODE TEST OK (picker, signals, arena maths, leader rule)
-  dashboard-test.js   node tests/dashboard-test.js → DASHBOARD TEST OK (whale feed never fabricates, funnel, exact Proof numbers, 9 agents, no copied branding)
-  dashboard-smoke.py  python3 tests/dashboard-smoke.py → headless dashboard (hero, constellation, chart, whale tape, Proof, theme toggle)
   ai-smoke.py         python3 tests/ai-smoke.py → headless AI Mode flow (toggle, run-all, 5 AI trades, Arena)
   smoke-test.py       headless Chromium UI smoke test
   smoke-live-stubbed.py  live-scan pipeline with stubbed transport
@@ -179,8 +141,6 @@ STATUS.md             build status, verification log, confirmed identities
 ```bash
 node tests/engine-test.js          # engine on real snapshot data
 node tests/ai-mode-test.js         # AI Mode picker, strategy signals, arena maths
-node tests/dashboard-test.js       # v3: whale feed never fabricates, funnel, exact Proof numbers
-python3 tests/dashboard-smoke.py   # headless v3 dashboard (needs local server + Playwright + Chromium)
 python3 tests/ai-smoke.py         # headless AI Mode flow (needs local server + Playwright + Chromium)
 python3 tests/smoke-test.py        # needs: local server + Playwright + Chromium
 python3 tests/smoke-live-stubbed.py
