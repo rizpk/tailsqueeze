@@ -28,6 +28,40 @@ python3 -m http.server 8137
 No build step, no npm install, no Rust. Static files only — deploy by
 dragging this folder into Netlify Drop, or `vercel` as a static site.
 
+## v3 dashboard — a live AI-agent terminal (added Dec 2, evening)
+
+The home page is now a live dashboard (light terminal by default, Dark Slate
+toggle in the header restores the earlier locked scheme):
+
+- **Hero:** paper balance ($100 pot) with multiplier (× from $100) and win/loss
+  record, live session clock, and a scan funnel that counts up —
+  scanned → filtered → picked → blocked — from the real scan.
+- **Agent constellation:** a central TailSqueeze orb with **9 named agents**
+  around it, each with a live micro-stat computed from real app state:
+  Squeeze Scout (Ready count), Volume Spike (24h volume, stablecoins
+  excluded), Whale Exit (large sells), Holder Flow, Liquidity Gate, Fresh
+  Scout, Smart Money (large buys), Sizer ($1 risked), Executor (paper
+  trades placed). Nine checks, not anyone else's agent count.
+- **Ticker strip:** top coins with live price + 24h % from CoinGecko.
+- **Featured chart:** candlestick chart (CoinGecko OHLC) for the first Ready
+  coin, with green BUY markers where a paper trade opened and red SELL
+  markers where one closed.
+- **Live trade feed:** BUY / SELL / SKIP / STOP rows from real paper trades,
+  with $ P&L where a trade closed.
+- **Whale tape — large trades ($1,000+):** CoinGecko Pro has **no**
+  per-trade endpoint, so large trades come from Binance public REST
+  (BTC/ETH/SOL, `quoteQty` = USD size) and GeckoTerminal pool trades
+  (`volume_in_usd`, buy/sell, wallet), polled every 15s, every row labelled
+  with its source. A failed poll pauses the feed ("feed paused — last seen
+  …") and shows the last real rows; an empty feed shows nothing, never a
+  fabricated row. Tested: `largeTrades()` drops below-threshold, duplicate,
+  sourceless and size-less rows.
+- **Theme:** light terminal by default; the ◐/☀ button switches to Dark
+  Slate & Mint and remembers the choice in the browser.
+- **Strategy selection:** AI Mode and the Arena run only the strategies you
+  switched on in the Strategies menu; the dashboard shows the active
+  strategies and their live paper P&L.
+
 ## AI Mode — let the app pick, then watch the race (added Dec 2, evening)
 
 AI Mode is off by default. Turn it on from the Squeezes home page.
@@ -47,8 +81,8 @@ AI Mode is off by default. Turn it on from the Squeezes home page.
   $10 risked, 1.5x ATR stop, target 2x the stop — so the race is fair.
   That is NOT the backtest: the backtest used each strategy's own exits.
   The leaderboard is sorted by live total R and shows the backtest baseline
-  next to it (Bollinger at 1H +57.0R / PF 1.20 was the only winner; RSI
-  −108.4R and MACD −136.6R lost). A strategy is called “Current leader —
+  next to it (Bollinger at 1H +39.2R / PF 1.13 was the only winner; RSI
+  −90.8R and MACD −108.9R lost — one window, 5 Jun – 2 Dec 2026). A strategy is called “Current leader —
   candidate for live testing” only with at least 5 closed trades and at
   least 2R ahead of second place. **That label is not a green light** — it
   means test it more, on paper. AI Mode never places, suggests or enables
@@ -71,6 +105,91 @@ AI Mode is off by default. Turn it on from the Squeezes home page.
   RSI on a perfectly flat series read 100 (oversold logic fired on a dead
   coin) — it now reads 50 when there is no movement at all.
 
+## Short-timeframe spec (A–D) + risk engine (added Dec 2, night)
+
+Riz's Short-Timeframe Crypto Algorithmic Trading Specification (1m–15m),
+integrated as four more strategies in the Arena and the Strategies menu —
+with the spec's own rules, and its own backtest, run first and reported
+honestly.
+
+- **Strategy A — BB + RSI mean reversion** (5m/15m): Bollinger 20/2.2,
+  RSI 14, ADX < 25; long on close under the lower band + RSI < 28 + a
+  bullish confirmation candle (mirror short, RSI > 72). Target 1R (middle
+  band / 1.5× ATR), stop 1.5× ATR.
+- **Strategy B — Keltner squeeze breakout** (5m/15m): Bollinger 20/2.0
+  inside Keltner 20/1.5 ATR for ≥3 candles, breakout close outside the
+  band, volume > 1.8× its 20-period average, close on the EMA200 side.
+  Stop 1.5× ATR, target 2R. The Chandelier trailing stop is NOT modelled
+  in the live signal (the app says so) — the hard stop is what is shown.
+- **Strategy C — VWAP + dual-EMA pullback** (1m/3m/5m): VWAP resetting
+  daily at 00:00 UTC, EMA 9/21, RSI 14, ADX > 25; long above VWAP with
+  EMA9 > EMA21, a pullback touching EMA9 with RSI 40–50 (never under 35),
+  entry on the break above the pullback high (mirror short). Stop 1.2×
+  ATR, target 2R. The 50%-at-1:1.5 scale-out is NOT modelled (app says so).
+- **Strategy D — Funding + order-book fade** (1m/5m): **data-gated — never
+  traded in the app.** It needs order-book imbalance, funding rate and
+  open-interest delta; CoinGecko has none of those, so the signal function
+  always returns "no trade" and the menu row is disabled with the reason
+  shown. The lab backtests D on Binance futures funding + OI history
+  where that data exists (no order book — labelled partial), or reports it
+  as not backtested. **No OBI/funding value is ever invented.**
+- **Global rules (spec §1), applied to every spec signal:** indicators on
+  closed candles only (no lookahead); liquidity filter — 24h volume over
+  $50M **and** ATR(14)/close over 0.15% — and the filter **fails closed**:
+  unknown volume blocks the trade instead of letting it through.
+- **Risk engine (spec §6), wrapped around every strategy, main pot and
+  Arena pots alike:** position size = equity × risk% ÷ |entry − stop|
+  (default 1% risk); circuit breakers — **halt new trades for 24h if the
+  day's loss passes 3% of the day's starting equity; pause 60 minutes
+  after 4 consecutive losses**. A loss that trips both counts once (at 1%
+  risk the 3% daily halt fires on the 4th loss before the cooldown can —
+  the cooldown only bites at ≤0.75% risk). Leverage caps are shown, not
+  used: ≤10× BTC/ETH, ≤5× alts — the app is 1x paper, always. The
+  dashboard has a live **Risk panel** (risk per trade, today's loss vs the
+  3% limit, consecutive losses, status, caps).
+- **Backtest (lab, Binance klines, 180 days, 6 coins, 0.05% taker fee +
+  0.02% slippage per leg, no lookahead, liquidity filter as an entry gate,
+  risk engine as a post-filter): DONE — 0 of 8 pass.** A 5m −31.8R (PF 0.28,
+  144 trades), A 15m −9.5R (PF 0.53, 58); B 5m −56.8R (PF 0.59, 317), B 15m
+  −23.6R (PF 0.80, 247 — closest near-miss); C 1m −331.6R (PF 0.49, 2,336),
+  C 3m −335.5R (PF 0.55, 2,466), C 5m −294.0R (PF 0.60, 2,194) with ~70%
+  max drawdown per coin; D-partial 0 trades (funding never reached the
+  ±0.03–0.05% thresholds; no order book exists in any public Binance dump,
+  so D is not meaningfully tested). Risk-filtered numbers are the menu
+  numbers. Pass bar is the same as before (total R > 0, profit factor > 1,
+  ≥30 trades, fees + slippage on, risk-filtered). Every row is OFF with its
+  failing number shown, exactly like the 0/18 short-interval rows.
+  Expectancies (−0.10 to −0.22R/trade) exceed the ~0.10–0.14R fee cost, so
+  the gross edge is negative before fees. Full table:
+  `~/workspace/crypto/strategy_lab/results_short_tf_spec.md` (+ `.json`).
+  Nothing was tuned.
+- **Lab codebases:** the lab can reuse Freqtrade / Jesse / CCXT / pandas-ta
+  / TA-Lib as references. They are **not** app dependencies — the app is a
+  static site with no build step and no dependencies at all.
+
+## Dashboard interactivity (added Dec 2, night)
+
+- **Whale tape shows 5 trades, no more** — the rest scroll inside a
+  fixed-height list ("Showing 5 of N — scroll the list for more").
+- **Every agent pill is a button and does something:** Squeeze Scout
+  filters to Ready coins and jumps to the coin grid; Volume Spike sorts by
+  24h volume and jumps to the grid; Whale Exit / Smart Money jump to the
+  whale tape; Holder Flow / Liquidity Gate / Fresh Scout open the Fresh
+  tab; Sizer jumps to the risk panel; Executor jumps to the trade feed.
+  The centre orb opens the trade feed. Each target flashes for ~2s so you
+  can see where you landed. (Fixed during testing: the first version used
+  smooth scrolling, which moved the page under a fast second tap — the
+  scroll is now instant.)
+- **Trade notifications — sound + toast, on every event:** opening a trade,
+  closing one, hitting a target (green, +$ P&L) or hitting a stop (red,
+  −$ P&L) plays a short WebAudio tone (no audio file; open = one blip,
+  target = rising two notes, stop = falling two notes) **and** shows a
+  toast with the coin, the $ P&L and the reason. Toasts stack (max 4) and
+  stay 8s or until dismissed. The header 🔊 Sound button mutes/unmutes
+  (remembered per browser); Settings has the same switch. Sound starts on
+  (default ON) but browsers only allow audio after you tap something —
+  the first tap on the page unlocks it.
+
 ## The squeeze (the one idea, honestly)
 
 Bollinger (20, 2.0) on 4-hour candles; bandwidth = (upper − lower) / middle;
@@ -78,24 +197,29 @@ Bollinger (20, 2.0) on 4-hour candles; bandwidth = (upper − lower) / middle;
 1.5× ATR(14); target = 2× the stop distance; 1% risk per trade at 1x.
 On the $100 paper pot that is $1 risked: wrong ≈ −$1 (−1R), right ≈ +$2 (+2R).
 
-Backtest (strategy lab, 1h Binance candles, 27 May – 23 Nov 2026, 6 coins,
-452 trades): **+57.0R, profit factor 1.20, +0.13R/trade, win rate 40.5%** —
-the only winning strategy of six tested. The **Proof** page in the app shows
-the full table plus the caveats: thin edge, all out-of-sample profit came
-from the selloff fold (rally fold −9.0R), narrow parameter pocket
-(Bollinger 20 + 1.5× ATR stop are load-bearing), single 180-day window,
-no slippage/funding modelled. Live the app scans **4h** CoinGecko candles
-(free `/ohlc` gives 180 of them over 30 days) — same formula, different
-clock. See `~/workspace/crypto/strategy_lab/results.md`.
+Backtest (strategy lab, 1h Binance candles, **5 Jun – 2 Dec 2026**, 6 coins,
+462 trades): **+39.2R, profit factor 1.13, +0.085R/trade, win rate 39.2%** —
+the only winning strategy of six tested. **No strategy wins 60%+ and makes
+money** — the high win-rate run (16 candidates, 1h/4h) found 0 of 32 passing;
+the closest thing to a high win rate is the trap: Bollinger TP 0.5R wins
+70.5% and loses −16.9R. The **Proof** page leads with the recommendation
+(Bollinger 1h, +39.2R, 462 trades, 39.2% win, +0.085R/trade) + the trap
++ the near-misses (BB fade 4h 56.1% / +11.0R; BB squeeze 1.0R 55.0% / +3.4R),
+then the 0-of-18 short intervals and what a genuine 60%+ winner would need;
+the full loser table is collapsed, not hidden. The original lab window
+(27 May – 23 Nov 2026, 452 trades, +57.0R, PF 1.20) is kept in Proof as a
+historical note. See `~/workspace/crypto/strategy_lab/results_high_winrate.md`.
 
 ## Data sources (all reads, no keys required unless noted)
 
 | Source | Used for | Endpoints |
 |---|---|---|
 | **CoinGecko** (market data — the hackathon's API) | Everything price-related | `GET /coins/markets` (top 250 by volume; `category=xstocks-ecosystem` for Stocks), `GET /search/trending`, `GET /coins/{id}/ohlc?days=30` (180 × 4h candles), `GET /coins/{id}` (Solana mint + info), `GET /coins/{id}/market_chart` (fallback history) |
-| **Binance public data** (no key) | Short-interval candles for the Arena (1m / 5m / 15m / 1H) — CoinGecko's free `/ohlc` only gives 4h candles. 6 lab coins only. | `GET https://data-api.binance.vision/api/v3/klines?symbol=…&interval=…&limit=200` |
+
+Large trades come from **CoinGecko + GeckoTerminal + public exchange tape** — CoinGecko has no per-trade endpoint, so the whale tape is Binance public trades + GeckoTerminal pool trades, every row source-labelled, $1,000+ only, polled every 15s.
+| **Binance public data** (no key) | Short-interval candles for the Arena (1m / 5m / 15m / 1H) — CoinGecko's free `/ohlc` only gives 4h candles. 6 lab coins only. **Whale tape: recent trades for BTC/ETH/SOL** (`quoteQty` = USD size, `isBuyerMaker=false` = taker bought) — the large-trade feed, $1,000+ only. | `GET https://data-api.binance.vision/api/v3/klines?symbol=…&interval=…&limit=200`, `GET https://data-api.binance.vision/api/v3/trades?symbol=…&limit=20` |
+| **GeckoTerminal** | Fresh: new Solana pools + pooled liquidity. **Whale tape: recent trades of the first Fresh pool** (`volume_in_usd`, buy/sell, wallet). | `GET /networks/solana/new_pools`, `GET /networks/solana/tokens/{mint}`, `GET /networks/solana/pools/{address}/trades` |
 | **Jupiter** | Read-only swap preview (0.1 SOL → token/USDC). No execution, no signing. | `GET https://api.jup.ag/swap/v1/quote` (primary; v6 kept as fallback), `GET https://tokens.jup.ag/token/{mint}` (decimals) |
-| **GeckoTerminal** | Fresh: new Solana pools + pooled liquidity | `GET /networks/solana/new_pools`, `GET /networks/solana/tokens/{mint}` |
 | **Solana RPC** | Fresh: top-10 holder share | `POST https://api.mainnet-beta.solana.com` — `getTokenLargestAccounts` |
 | **Phantom** | Wallet connect (Wallet Adapter first, injected provider fallback, demo mode fallback). Watchlist + paper trades are stored per wallet, in the browser only. | — |
 
@@ -108,27 +232,303 @@ in Settings (stored in the browser only, sent only to CoinGecko).
 `x-cg-pro-api-key`** (a Pro key on the public host returns error 10010).
 Never commit a key — see `.env.example`.
 
-## Colour scheme (locked Dec 2)
+## v4 — Dec 3 review, bug fixes, obsidian redesign, Strategies Live (local only, NOT deployed)
 
-**Dark Slate & Mint, dark mode only.** Page `#1C1917`, deep `#0C0A09`,
-card `#292524`, border `#44403C`, text `#FAFAF9`, muted `#A8A29E`,
-accent mint `#2DD4BF` (dark text `#0C0A09` on mint), success `#34D399`,
-danger `#F87171`, warning `#FBBF24`. Large readable text, high contrast.
+### The Dec 3 review, implemented (in priority order)
+1. **CoinGecko caching + stale-data badge.** Markets and trending are
+   cached like OHLC already was (localStorage, per-endpoint TTL). The
+   dashboard shows "CoinGecko: Live / Cached / Stale / Snapshot" plus
+   "updated X min ago". A 429 keeps the last good data on screen with a
+   Stale badge and its age — stale prices are never shown as live.
+   Only when nothing exists to show does a fetch error surface.
+2. **Arena leaderboard: Expectancy (R/trade) + Max Drawdown (R)**
+   columns, next to Net R, Win Rate, Closed Trades — plus a **Wins**
+   column (7W / 3L). Sort toggles between Total R and Expectancy,
+   labelled; the leader gate is unchanged (+2R AND ≥5 closed trades).
+3. **Breakout confirmation.** A setup is Ready only on a **closed
+   candle breaking above the coil high (Long) or below the coil low
+   (Short)**, with a wick guard (the break candle's wick in the break
+   direction ≤ 1× ATR) and volume confirmation where candles carry
+   volume (CoinGecko /ohlc has no volume column, so that check is
+   skipped on the main scanner and the card says so). Coiling alone
+   stays Coiling. **Guards:** last-candle range > 2× ATR → `erratic`
+   (blocked); known 24h volume < $10M → `too-thin` (blocked); unknown
+   volume passes. **Stops widen with volatility:** 1.5× ATR normally,
+   2.0× ATR when ATR/price > 3%, never tighter than the last candle's
+   range. The rule is stated on the card and in How It Works.
+4. **AI Mode "Run all best trades".** (a) **Correlation guard** —
+   greedy cap at 0.7 on the top picks' return correlation, flagged in
+   the confirm sheet. (b) **Confirmation summary BEFORE placing:**
+   total capital at risk ($5 of $100), max loss if all 5 stop out
+   (about −$5.30 with friction), expected payout if all 5 hit target
+   (about +$9.70), expected wins 2.025 at the 40.5% lab win rate.
+   (c) **Dedup:** never a second trade for the same coin+direction
+   while one is open — the button reads "Already open".
+5. **Paper fill friction, everywhere, one number: 0.07% per fill**
+   (0.05% taker + 0.02% slippage). Trigger lines sit 0.07% past the
+   stop/target, so a price that merely touches the line and reverses
+   does not count. A target pays about +1.94R and a stop about −1.06R
+   on $1 risked ($10 risked in the Arena: about +$19.40 / −$10.60).
+   Applied identically in the main pot and every Arena pot.
+6. **Proof — direction / regime stats.** Every trade is labelled
+   Long vs Short / breakout vs breakdown. Proof §6 shows the lab
+   split (Bollinger 1h, 452 trades: Longs 230, 42.2% win, +38.1R,
+   +0.17R/trade; Shorts 222, 38.7% win, +18.9R, +0.09R/trade) and
+   the walk-forward regime folds (rally −9.0R, grind +4.6R, selloff
+   +37.5R) — the edge is selloff-skewed. Honest +0.13R/trade, 1x
+   paper-only, "not financial advice" framing kept.
+7. **UX.** (a) Every card has a **"Why this setup"** line computed
+   from its real data, never a canned line. (b) The wallet note says
+   plainly whether watchlist/paper trades live only in this browser
+   or are synced to Phantom, and what a disconnect/account switch
+   does. (c) Cadence is stated: the core scan is hourly (4H
+   CoinGecko candles); sub-hourly Arena intervals come from Binance
+   public klines sampled once a minute — no tick-level data anywhere.
+
+### The Dec 3 screenshot bugs — what they were, what fixed them
+1. **Instant stop-out (critical).** Chainlink "hit stop at $8.95"
+   while the card showed $8.95: pre-review, Coiling coins were
+   traded with direction defaulting to "up", so entry was the coil-
+   high price while live price sat inside the coil — the stop was
+   already breached at open. **Fix:** minimum stop-distance floor
+   `max(1.5× ATR, 1.0% of price, last candle range)` in `analyse()`
+   and in every Arena plan, **plus a 3-hour post-stop cooldown** —
+   no re-entry on the same coin for 3h after a stop-out. A trade can
+   no longer stop out in the same poll cycle it opened.
+2. **Directional blindness (critical).** Every Ready card said
+   "direction is not settled yet" while the feed placed BUY on all
+   of them in a red market (1W/6L, −4R). **Fix:** the breakout-
+   confirmation rule above — no direction, no trade — **plus a BTC
+   trend filter: longs pause when BTC is down more than 2% in 24h**
+   (shorts still allowed; unknown BTC move never blocks).
+3. **"Bollinger squeeze 4H −74.0R · 74 closed" (critical).** Root
+   cause found: `refreshPrices` runs every 60s and called
+   `arenaSignalCheck()` each time, while `strategySignal` re-fired
+   on unchanged candles — a churn loop (open → instant stop-out →
+   re-open next minute, −1R each). **No seed data exists** —
+   `freshArena()` starts with empty `closed: []` and backtest
+   numbers live only in a separate column, so the 74 were live
+   churn, not seed leakage. **Fix:** a signal fires at most once
+   per signal candle (`lastSignal` per entry, keyed by candle
+   time), plus the stop floor and the cooldown. Stop-before-target
+   on the same candle is kept as the conservative tie-break, with a
+   comment that the 1.0% floor makes both trigger lines
+   unbreachable by one live price.
+4. **Duplicate copy on cards.** The `stateBlurb` + `nextLine` pair
+   repeated the same paragraph. **Fix:** one plain-English lead
+   line, then concrete metrics — coil range % (tightest in Nd),
+   breakout trigger price — and **exact Entry / Stop / Target
+   prices on the card**, never hidden behind a link.
+5. **Agent Hub counters out of sync.** **Fix:** `dashboardCounters()`
+   is now the ONE shared store (pot, total R, W/L, placed, Arena R,
+   whale, pools, coins, ready, volume) — the pot pill, the hero, the
+   feed and the Executor all read it. Each of the 9 checks carries a
+   status pill (OK / Warning / Blocked).
+6. **Nav / mode duplication.** **Fix:** 5 core nav items (Squeezes,
+   My Pot, AI Arena, Proof, How It Works); Stocks, Fresh,
+   Strategies, Settings moved into a "More ▾" drawer; the duplicate
+   Squeezes/Stocks/Fresh pill bar is deleted. One mode only: **Live
+   Paper Mode** (real-time CoinGecko prices, play money) — "Try demo
+   mode" is now "Try without a wallet" (a demo wallet is a simulated
+   identity, not a second mode).
+7. **Copy consistency.** The exact phrase **"CoinGecko +
+   GeckoTerminal + public exchange tape"** is used everywhere
+   (landing copy, dashboard note, README) — CoinGecko has no
+   per-trade endpoint; large trades are Binance public trades +
+   GeckoTerminal pool trades.
+
+### Redesign (v4, vanilla CSS/JS only — no React/Tailwind/Framer)
+- **Dark obsidian is the new default:** canvas `#0B0E14`, card
+  `#121722`, elevated/active `#182030`, 1px hairline borders
+  `#232B3A`, tabular numerals everywhere
+  (`font-variant-numeric: tabular-nums`) so live prices never
+  jitter. Light terminal kept as the toggle alternative; Dark Slate
+  & Mint is retired as a separate theme (an old saved `dark` maps
+  to obsidian). Accents restrained: emerald confirmed breakouts /
+  wins, amber coiling / caution, soft coral stops.
+- **Single source of truth:** one Play Pot Pill in the top bar
+  (`$96.00 · −4R · 1W/6L · Paper Only` — values from real state),
+  synced with the live feed and the Executor.
+- **Progressive disclosure:** cards lead with plain-English
+  outcomes ("Tightest quiet spell in 28 days", "$1 risk → $2 target
+  on a $100 play pot"), exact Entry/Stop/Target on the card, and a
+  toggle for indicator/ATR details.
+- **Signature motion (spring/ease-out 200–380ms, purposeful only,
+  `prefers-reduced-motion` respected):** spring-compression meter
+  on squeeze cards (boundary ticks squeeze inward as volatility
+  compresses, subtle pulse when price tests a breakout level);
+  interactive payoff bar (hover/drag Stop → Entry → Target, preview
+  −$1.06 / +$1.94 after friction); staggered card entrances (180ms,
+  12px y-offset) with a shared-layout filter pill across All / Ready
+  / Coiling / Cooling Off; live feed rows slide in from the top with
+  a brief border highlight, and a floating −$1.00 / +$2.00 delta
+  badge appears next to the pot balance on a close.
+- **9 Checks pipeline drawer:** the big circular agent diagram is
+  gone as the above-the-fold centrepiece; the 9 checks are a sleek
+  status strip — clicking any check opens a drawer with its real
+  CoinGecko / GeckoTerminal / exchange feed status and why coins
+  passed or were blocked. All 9 agent names and real stats kept.
+- **Screens:** Squeeze Deck with filter pills + market regime banner
+  (BTC move & cooldown status); Featured Chart + Feed with
+  ENTRY/STOP/TARGET lines and reason tags on feed rows ("Cooldown
+  active" instead of instant re-entry); AI Arena pots with Net R /
+  Expectancy / Win Rate / Max DD / Leader badge (≥+2R and ≥5
+  closed) plus an animated progress bar toward the leader
+  threshold; Proof & How It Works with interactive step/regime tabs
+  (how a squeeze forms / breaks / fails).
+- **Guardrails in plain English:** a visible "Blocked & skipped"
+  list gives the reason per coin ("Already open", "Post-stop
+  cooldown", "Low liquidity", "Erratic candle") — never a silent
+  filter.
+
+### Strategies Live (inside AI Arena) + win-count recommendation + Market Bias
+- **Strategies Live** is a strategies × coins live matrix: for every
+  switched-on entry, its risk-engine state (consecutive losses,
+  cooldown with countdown, daily loss vs the 3% halt), its open
+  trades (coin, direction, entry, current price, stop, target, live
+  open P&L in $ and R, status) and its closed-trade record grouped
+  by coin (count, W/L, total R/$, last outcomes TP hit / SL hit /
+  Closed). Rows update on the same poll as the feed, with the same
+  sound + green/red toast on TP/SL, from the same single store.
+  Switched-off entries sit in a collapsed "Off" section with their
+  backtest numbers, never as live.
+- **Win-count leaderboard.** The Arena table has a Wins column
+  (wins / losses) beside Net R, Expectancy and Max Drawdown, and a
+  recommendation callout: a strategy is recommended for live
+  testing only when it also has **Net R > 0 AND profit factor > 1
+  AND ≥5 closed trades**. If the most-wins strategy is losing money
+  (high win rate, negative R — the trap Proof §1 shows), it is named
+  **"Most wins, but LOSING money — NOT recommended"** and the
+  recommendation goes to the best strategy that passes the gate, or
+  to "No strategy qualifies yet" if none does. A money-losing
+  strategy is never recommended. Labelled "Candidate for live
+  testing — paper only so far".
+- **Market Bias panel (dashboard).** BTC trend (up/down/flat + %
+  move), Long vs Short signal split per timeframe (1m/3m/5m/15m/1H/
+  4H) from the switched-on strategies, and an overall bias (Long ≥
+  60% Long signals, Short ≤ 40%, else Neutral) with whether it
+  agrees with BTC's direction. Sources labelled: CoinGecko 4H scan
+  + Binance public klines, sampled once a minute. Signals are not
+  predictions — see the direction backtest below.
+- **Direction / bias backtest** (`strategy_lab/run_direction_bias.py`,
+  `results_direction_bias.md` + `.json`): per strategy × short
+  interval, the Long/Short signal split, direction accuracy
+  (TP-before-SL among decisive exits) and BTC alignment. **LANDED
+  Dec 3 — 26 cells, 405,296 signals in the 1m aggregate alone.**
+  Verdict: **direction is worse than a coin flip.** Mean accuracy
+  per timeframe 31.7–34.1% (1m 31.8%, 3m 34.1%, 5m 31.7%, 15m
+  33.4%); best lab cell MACD 5m 39.6%, best overall Spec A 46.0%
+  (5m and 15m); RSI mean reversion 6.1–11.0% — its targets almost
+  never land before its stops. Aggregate Long share 47.6–50.4% per
+  timeframe — **Neutral everywhere**, even though BTC fell 4.6–7.0%
+  over the window; the only real leans are small cells (Spec A 5m
+  61.1% Long, Range 1m 57.1% Long, Range 15m 39.6% Long). BTC-hold
+  alignment 34.8–52.1% — at or below a flip: the bias does not
+  predict the next move. Spec B/C agree with BTC's *prior* 24h move
+  70–75% of the time but hold-align only 35–47% (they chase the
+  trend, then it reverses). Totals in that report are raw engine
+  trades (C 1m raw −366.2R vs risk-filtered −331.6R). The Market Bias
+  panel is labelled a read on strategy behaviour, not a call — and
+  the app inverts nothing: a systematically-wrong signal is not a
+  tested edge.
+
+### Snapshot impact of the review rules
+On the Dec 2 snapshot the confirmed-breakout rule changes the funnel
+to **Scanned 26, Filtered 10, Picked 0, Blocked 16** (3 erratic:
+ritual, evaa-protocol, monad; 3 too-stable; the rest Coiling without
+a break or thin). AI Mode correctly picks nothing on this snapshot —
+that is the rule working, not a bug.
+
+### Bollinger discrepancy — RESOLVED Dec 3 (lab re-run, evidence in hand)
+Recomputing the Bollinger 1h lab window from the backup data gives
+Longs +38.1R / Shorts +18.9R = +57.0R (matches the published table
+exactly — the original window reproduces). The same recompute on the
+current Jun–Dec window gives **+39.2R** (Longs 232 trades, 41.4% win,
++32.8R; Shorts 230 trades, 37.0% win, +6.4R). The **+3.5R** Jun–Dec
+figure quoted earlier in Proof/config was wrong and does not reproduce
+from any run — it is removed everywhere. One window is now used for
+every app number: **5 Jun – 2 Dec 2026** (462 trades, +39.2R, PF 1.13);
+the original May–Nov window (+57.0R, 452 trades) stays in Proof only
+as a labelled historical note. Direction split: 84% of the edge comes
+from longs. Lab files: `~/workspace/crypto/strategy_lab/results.md` +
+`results.json` (re-run Dec 3).
+
+## v5 — Dec 3 live-audit fixes (local only, NOT deployed — ready for Riz to git-push)
+
+The live site did **not** match the v4 build report: Riz's Dec 3 00:58 PKT
+push (commit `235471c`) carried the v4 message but the v2 core files —
+during the rebase onto `541adb6` the six core files were resolved taking
+the wrong side (`git checkout --ours` is correct for a merge but wrong
+for a rebase, where `--ours` is the upstream v2). Live audit
+(`python3 tests/live-audit.py`, 16 markers) scores the live site **1/16**;
+the same markers score the local tree **16/16**. Safe push route: plain
+merge, or a fresh clone + copy + push — never a rebase with
+`checkout --ours` on these files. Full audit table in STATUS.md.
+
+- **Strategies menu defaults fixed (honest):** `menuDefaults()` had an
+  operator-precedence bug (`d[e.key] = e.interval === '1H' || ... || !!passes`
+  made every 1H row ON). It is now passes-only — **1 of 45 rows ON**
+  (Bollinger 1H, the only fee-test pass); stored menus are versioned
+  (`ts_strat_menu_v2`) and sanitised, failing rows forced OFF.
+- **Proof restructured, numbers unchanged in honesty:** leads with the
+  recommendation (Bollinger 1h, Jun–Dec, +39.2R, 462 trades, 39.2% win,
+  +0.085R/trade, Longs +32.8R / Shorts +6.4R), then the high win-rate trap
+  (RSI 1H wins 51.4% and still loses −90.8R), then the full loser table
+  inside a collapsed `<details>` — visible, not first. The wrong +3.5R
+  figure is gone everywhere (lab re-run: Jun–Dec is +39.2R; the original
+  May–Nov window reproduces exactly at +57.0R). One window everywhere:
+  **5 Jun – 2 Dec 2026**.
+- **Compact home:** Cooling Off (21 coins) collapses behind a
+  "Show cooling off" expander; Ready + Coiling visible by default;
+  cards denser (smaller padding, 15px title, smaller meters/payoff).
+- **No dead controls:** card click → coin detail; pot pill → My Pot;
+  freshness line → per-feed panel with a real last-updated value per
+  feed (never an empty "Last updated:"); "Scan live now" shows a
+  spinner + "Scanning N/29…" from the first second + a finished
+  timestamp. Arena rows have a sparkline (last 30 equity points) and
+  a Live curve column, and drill down to their recent trades on click.
+- **Cards fixed:** "% today" falls back to the 4h candles when
+  CoinGecko gives no 24h change (was blank on Beldex, Super Inu);
+  payoff bar is labelled "Fixed 1:2 payoff template — the same on
+  every card"; Run-all dialog lists the same Ready set as the filter.
+- **Two real bugs found by the v5 smoke test and fixed:** the freshness
+  panel called `openModal()`, which does not exist (modals open via
+  `classList.add('open')`); and the freshness check read
+  `dataset.freshness`, which is `""` for a valueless attribute
+  (now `hasAttribute`). A missing favicon 404 is fixed with an inline
+  SVG icon.
+- **Arena churn, explained honestly:** the live −74.0R / 74 closed /
+  0 wins was the v2 re-fire bug (`refreshPrices` every 60s re-fired
+  `arenaSignalCheck()` on unchanged candles; local v4/v5 has the
+  `lastSignal` once-per-candle fix). Remaining short-TF losses after
+  the fix are genuine strategy losses — the lab says all short
+  intervals lose; the app does not hide that.
+
+## Colour scheme (v4 — dark obsidian by default, light toggle)
 
 ## Files
 
 ```
-index.html            shell + nav (3 tabs + trades/how/proof/settings)
-app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI
-squeeze.js            pure engine: Bollinger squeeze + freshFlags (Node + browser)
-config.js             endpoints, thresholds, no secrets
-styles.css            Dark Slate & Mint
+index.html            shell + nav (5 core items + More drawer) + theme boot (obsidian default)
+app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v4 dashboard + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
+squeeze.js            pure engine: Bollinger squeeze + freshFlags + largeTrades/funnel/whale stats + spec A–D (Keltner, VWAP, liquidity filter) + risk engine + confirmed-breakout/stop-floor/cooldown/BTC-filter/correlation/friction/arenaRecommend/biasVerdict (Node + browser)
+config.js             endpoints, thresholds, no secrets; agents, whale tape, high-winrate numbers, spec fees/slippage/risk, sound + whale max-visible
+styles.css            Dark obsidian (default) + light terminal toggle; compression meter, payoff bar, checks strip/drawer, bias panel, stagger, pot pill
 sample-data.json      real Dec 2 snapshot: 32 coin OHLC + 12 stock OHLC,
                       top-30 markets, 15 trending, 10 fresh pools + flags
 tests/
   engine-test.js      node tests/engine-test.js  → ENGINE TEST OK
   ai-mode-test.js     node tests/ai-mode-test.js → AI MODE TEST OK (picker, signals, arena maths, leader rule)
-  ai-smoke.py         python3 tests/ai-smoke.py → headless AI Mode flow (toggle, run-all, 5 AI trades, Arena)
+  dashboard-test.js   node tests/dashboard-test.js → DASHBOARD TEST OK (whale feed never fabricates, funnel, exact Proof numbers, 9 agents, no copied branding)
+  spec-test.js        node tests/spec-test.js → SPEC TEST OK (A–D signals, Keltner/VWAP, liquidity filter, risk engine, whale 5-visible)
+  review-test.js      node tests/review-test.js → REVIEW TEST OK (caching/stale badge, expectancy+drawdown, confirmed breakout, correlation guard, summary math, dedup, fill friction, direction stats, "Why this setup", stop floor, 3h cooldown, BTC filter, once-per-candle signals, live counter excludes seed data, win-count recommendation, bias verdict)
+  review2-test.js     node tests/review2-test.js → 22 checks (Bollinger Jun–Dec +39.2R, menu defaults passes-only, Proof lead + collapsed losers, card/freshness/scan/cooling-off/Arena/payoff fixes)
+  review2-smoke.py    python3 tests/review2-smoke.py → REVIEW2 SMOKE OK (theme toggle, pot pill link, % today on every card, card → coin detail, freshness panel, scan progress, cooling-off expander, 1/45 menu toggles ON, Proof lead + no +3.5R, Arena curve + drill-down, no unexpected page errors)
+  live-audit.py       python3 tests/live-audit.py → fetches the live GitHub Pages files and checks 16 v5 markers; FAILS while the live site is still v2 — re-run after the git-push
+  review-smoke.py     python3 tests/review-smoke.py → REVIEW SMOKE OK (5-item nav + More drawer, pot pill = single store, Entry/Stop/Target on card, compression meter, payoff preview −$1.06/+$1.94, stagger, checks drawer, blocked reasons, BTC filter, cooldown, Strategies Live matrix + live TP, off strategies, win-count recommendation, bias panel)
+  spec-smoke.py       python3 tests/spec-smoke.py → SPEC SMOKE OK (9 pills, whale tape ≤5, risk panel, open/TP/SL toasts, sound toggle)
+  dashboard-smoke.py  python3 tests/dashboard-smoke.py → headless dashboard (hero, checks strip, chart, whale tape, Proof, theme toggle)
+  ai-smoke.py         python3 tests/ai-smoke.py → headless AI Mode flow (toggle, run-all, 5 AI trades, Arena, 45 menu toggles incl. spec)
   smoke-test.py       headless Chromium UI smoke test
   smoke-live-stubbed.py  live-scan pipeline with stubbed transport
   refresh-sample.py   refresh snapshot via Pro connector helper (markets/trending)
@@ -141,6 +541,15 @@ STATUS.md             build status, verification log, confirmed identities
 ```bash
 node tests/engine-test.js          # engine on real snapshot data
 node tests/ai-mode-test.js         # AI Mode picker, strategy signals, arena maths
+node tests/dashboard-test.js       # v3: whale feed never fabricates, funnel, exact Proof numbers
+node tests/spec-test.js            # spec A–D signals, liquidity filter, risk engine
+node tests/review-test.js          # Dec 3 review + bug-fix + win-count + bias verdict tests
+node tests/review2-test.js         # v5 audit fixes: Bollinger +39.2R, menu defaults, Proof lead, compact home, no dead controls
+python3 tests/live-audit.py        # fetches live GitHub Pages files, checks 16 v5 markers (expected FAIL until v5 is pushed)
+python3 tests/review2-smoke.py     # headless v5 UI test (needs local server + Playwright + Chromium)
+python3 tests/review-smoke.py        # headless Dec 3 UI test (needs local server + Playwright + Chromium)
+python3 tests/spec-smoke.py        # headless spec interactivity (needs local server + Playwright + Chromium)
+python3 tests/dashboard-smoke.py   # headless v3 dashboard (needs local server + Playwright + Chromium)
 python3 tests/ai-smoke.py         # headless AI Mode flow (needs local server + Playwright + Chromium)
 python3 tests/smoke-test.py        # needs: local server + Playwright + Chromium
 python3 tests/smoke-live-stubbed.py
@@ -162,4 +571,8 @@ python3 tests/smoke-live-stubbed.py
   (price refresh every 60s). No server, no background tracking. The same
   applies to AI Mode and the Arena — turn AI Mode on and keep the page open
   for the race to run.
+- **Strategy D never trades in the app** — it needs order-book imbalance,
+  funding and open interest, and no honest feed for those exists from
+  CoinGecko. The row stays visible, labelled data-gated, so the gap is
+  shown, not hidden.
 - No real trades, no leverage, no financial advice.

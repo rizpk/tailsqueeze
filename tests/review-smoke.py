@@ -253,6 +253,7 @@ async def main():
         # --- Win-count recommendation ------------------------------------
         rec = await page.evaluate("""() => {
             state.menu['bollinger-squeeze@1H'] = true;
+            state.menu['rsi-reversion@1H'] = true;  // v5 defaults are passes-only: switch on the losing row explicitly
             const mk = (r) => ({ coinId: 'bitcoin', direction: 'up', entry: 100, stop: 98, target: 104,
                                  r, feePct: 0.0007, sizeCoins: 1, loseUsd: 10, winUsd: 20,
                                  openedAt: Date.now(), closedAt: Date.now(), reason: 'target' });

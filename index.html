@@ -5,24 +5,43 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TailSqueeze — quiet coins, before they move</title>
 <meta name="description" content="TailSqueeze watches the 250 biggest coins plus trending long-tail coins for Bollinger squeezes, and explains each setup in plain English. Paper trading only. Built for the CoinGecko x Superteam Long Tail hackathon (Trading track).">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232DD4BF'/%3E%3Ctext x='16' y='22' font-family='sans-serif' font-size='16' font-weight='bold' text-anchor='middle' fill='%230C0A09'%3ETS%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="styles.css">
+<script>
+  // Theme boot: dark obsidian by default (Dec 3 redesign); the light
+  // terminal stays as the toggle alternative. Stored per browser.
+  // Older saves of 'dark' (Dark Slate) map to obsidian.
+  try {
+    let t = localStorage.getItem('ts_theme') || 'obsidian';
+    if (t === 'dark') t = 'obsidian';
+    document.documentElement.dataset.theme = t;
+  } catch (_) { document.documentElement.dataset.theme = 'obsidian'; }
+</script>
 </head>
 <body>
 <header class="top">
   <div class="brand">TailSqueeze<small>Long Tail hackathon · Trading track · CoinGecko data · Solana</small></div>
   <nav class="main" aria-label="Main">
     <a href="#/">Squeezes</a>
-    <a href="#/stocks">Stocks</a>
-    <a href="#/fresh">Fresh</a>
-    <a href="#/trades">My paper trades</a>
+    <a href="#/trades">My Pot</a>
     <a href="#/arena">AI Arena</a>
-    <a href="#/strategies">Strategies</a>
-    <a href="#/how">How it works</a>
     <a href="#/proof">Proof</a>
-    <a href="#" id="settings-btn">Settings</a>
+    <a href="#/how">How It Works</a>
+    <button class="nav-more" id="more-btn" aria-haspopup="true" aria-expanded="false">More ▾</button>
   </nav>
+  <div class="more-drawer" id="more-drawer" hidden>
+    <a href="#/stocks">Stocks — tokenised US stocks</a>
+    <a href="#/fresh">Fresh — new Solana launches</a>
+    <a href="#/strategies">Strategies — pick what AI Mode runs</a>
+    <a href="#" id="settings-btn">Settings — API key &amp; sound</a>
+  </div>
+  <div id="pot-pill" class="pot-pill" aria-label="Play pot"></div>
   <div id="wallet-area"></div>
+  <button class="theme-btn" id="sound-btn" title="Trade sounds on or off">🔊 Sound</button>
+  <button class="theme-btn" id="theme-btn" title="Switch obsidian / light theme">◐ Theme</button>
 </header>
+
+<div id="toasts" aria-live="polite" aria-label="Trade notifications"></div>
 
 <main id="app" aria-live="polite">
   <p class="muted">Loading TailSqueeze…</p>

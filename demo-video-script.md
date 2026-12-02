@@ -1,0 +1,148 @@
+# Demo video script — TailSqueeze v5 (≤ 3:00, one take per section)
+
+Record the live deployed app (not localhost) in a real browser, **dark
+obsidian theme (default)** — the dark terminal look is the point; the
+light terminal is still there on the toggle, but don't switch mid-take.
+Talk like you are explaining it to a friend who has never traded.
+Total: 2:55. Captions on. No background music needed.
+
+## 0:00–0:20 — Hook (show the dashboard)
+> "Most trading apps are built for pros. TailSqueeze is built for normal
+> people — one dashboard, nine little checks doing the watching for you.
+> It watches hundreds of coins for the quiet moment before a big move,
+> and tells you what to do in plain English, with play money. Up here is
+> your play pot — one number, everywhere in the app, so the balance, the
+> feed and the trade history can never disagree."
+
+Show: the header pot pill, the hero balance, the scan funnel counting
+up, the market regime banner (BTC's move today), the 9-checks strip.
+Point at the pot pill, not the numbers. The home is compact now —
+Ready and Coiling cards first, the cooling-off coins behind a
+"Show cooling off" expander, so the page is two scrolls, not ten.
+Tap the freshness line once: it opens a panel saying when each feed
+was last updated, so a stale feed never passes as live.
+
+## 0:20–0:55 — The checks + the chart (show the strip, then the chart)
+> "Each check is one guard — and every one is a button. Tap Squeeze
+> Scout and it shows you the Ready coins. Tap Whale Exit and it jumps
+> to the big trades — those come from CoinGecko, GeckoTerminal and the
+> public exchange tape, live, five at a time, and every row says where
+> it came from. Liquidity Gate blocks pools too thin to sell into.
+> Nothing here is invented — if a feed stops, it says so instead of
+> making numbers up. And this is the market bias panel: which way the
+> strategies are leaning, long or short, per timeframe, next to what
+> Bitcoin itself is doing — a read on what the strategies are doing,
+> not a prediction."
+
+Show: tap Squeeze Scout (grid filters + flashes), tap a check to open
+its drawer (feed status + why coins passed or were blocked), then the
+featured chart (Bitcoin).
+> "This is the featured coin. Green candles, red candles — and the
+> teal, red and green lines are the entry, the stop and the target of
+> the featured setup. You can see the whole plan on one chart."
+
+Show: the chart card with the ENTRY / STOP / TARGET lines, the live
+trade feed next to it (note a row's reason tag — e.g. "Cooldown
+active" — instead of a silent re-entry).
+
+## 0:55–1:25 — A card + AI Mode: one tap, five trades (with sound + toasts)
+> "A card leads with the plain-English outcome — the tightest quiet
+> spell in twenty-eight days, one dollar risked for a two-dollar
+> target on a hundred-dollar play pot. The exact entry, stop and
+> target are right on the card, and this bar is the payoff: drag
+> across it and it shows you what you lose if you're wrong and what
+> you make if you're right, before you tap anything. And this meter
+> is the squeeze itself — the band squeezing inward as the coin goes
+> quiet."
+
+Show: a Ready card — the compression meter, the Entry/Stop/Target
+boxes, drag the payoff bar from stop to target.
+> "Now the fun part. AI Mode picks the five tightest confirmed
+> breakouts and paper-trades all of them at once — but first it shows
+> you the deal: five dollars at risk, the most you can lose, the most
+> you can make, and it flags it if all five picks are really the same
+> bet in disguise. One dollar risked on each, stops and targets
+> already set. Play money only — nothing here ever touches a real
+> account. And when a trade opens, or hits its target, or hits its
+> stop, you hear it — and you see it: green for a win, red for a
+> loss, with the dollars on it. There's a mute button up here if you
+> don't want the sound."
+
+Show: turn AI Mode on, tap "Run all best trades", the confirm sheet
+(correlation note + worst/best case), confirm — a green toast pops
+("Opened"), the trades appear in the live feed and in My paper
+trades. If a target/stop hits on camera, point at the toast and at
+the floating delta badge next to the pot.
+
+## 1:25–1:55 — The Arena + Strategies Live (show the race, then the matrix)
+> "And while those run, the Arena races every strategy you switched
+> on against each other — each with its own thousand-dollar play pot,
+> ranked by expectancy, not by win rate, because win rate lies. This
+> is the new part: Strategies Live — every strategy, every coin it's
+> actually trading right now, entry, stop, target, open profit in
+> dollars and in R, live. And if a strategy is paused, it says why —
+> a cooldown, a losing streak, a daily loss limit. You pick the
+> strategies on the Strategies page. Short timeframes like one-minute
+> charts are there too, but they start switched off — we backtested
+> them and all eighteen lost money, so the app shows you the failing
+> numbers instead of hiding them. Four more strategies came from a
+> short-timeframe spec — mean reversion, squeeze breakout, VWAP
+> pullback, and a funding fade that needs exchange data we don't
+> have, so that one never trades and the app says so. And every
+> strategy runs under one risk engine: one percent risked per trade,
+> and it stops you for the day if you lose three percent. Oh — and
+> the app only ever recommends a strategy for live testing when it
+> has five closed trades, positive R and a profit factor over one.
+> The strategy with the most wins but losing money gets named as NOT
+> recommended. Never the other way round."
+
+Show: the Arena leaderboard (Expectancy + Max Drawdown columns, the
+win-count recommendation callout), scroll to Strategies Live (one
+open row, one closed record, one paused strategy with its reason),
+then the Strategies page toggles.
+
+## 1:55–2:30 — The three tabs (quick pass)
+> "The Squeezes tab is the core. Stocks does the same squeeze scan on
+> tokenised US stocks on Solana. Fresh watches brand-new launches and
+> flags the three things that matter first — liquidity, holders,
+> volume — before you even look at a chart. Same engine, same play
+> pot, same paper rules everywhere."
+
+Show: switch Squeezes → Stocks → Fresh (one card each, quick).
+
+## 2:30–2:55 — Proof + close (the honest part)
+> "And this is the part most apps hide: Proof. It opens with the
+> recommendation, not the losers: the only strategy that ever won in
+> our backtests was the Bollinger squeeze — plus thirty-nine R over
+> the last six months, four hundred and sixty-two trades, most of
+> the edge from longs. The first backtest, on an earlier window,
+> gave fifty-seven R — the edge thinned, it did not vanish. The
+> losing strategies are still on the page, in a section you can open
+> — nothing is hidden, the losers just aren't the first thing you
+> see. Win rate lies: a strategy that won seventy percent of its
+> trades still lost money, because its wins were small and its losses
+> were big. Short timeframes were worse than a coin flip on
+> direction — about a third of trades hit their target before their
+> stop. The edge, what there is of it, came from selloffs, not from
+> calm markets. Paper only, one-times, play money — and if you want
+> to check any of this, the numbers are all on this page."
+
+Show: the Proof page (the recommendation callout first, the win-rate
+trap, the collapsed full table — open it once on camera so the
+losers are seen — the regime tabs, the direction split). End on the
+dashboard.
+> "TailSqueeze. The quiet before the move — in plain English."
+
+## Recording notes
+- If the snapshot has no Ready coins on the day, inject nothing on
+  camera — use the "No confirmed breakouts right now" state honestly
+  and show a Coiling card's compression meter instead; do not fake a
+  Ready card for the video.
+- On the Strategies page, only Bollinger 1H is switched on — that is
+  the only row that passed the fee test, and the page says so. Do not
+  switch failing rows on for the camera.
+- The live app needs a real browser: CoinGecko/Jupiter calls fail
+  from the VM's datacenter egress, so record on a normal machine.
+- Keep the sound on for the toast beat; mute is in the header.
+- Do not show any API key, wallet address, or personal name on
+  camera. The app never displays them.
