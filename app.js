@@ -1,0 +1,1171 @@
+/* TailSqueeze — Trading track, Long Tail hackathon.
+ * Plain-English squeeze scanner for normal users. Paper trading only.
+ * Market data: CoinGecko API only. Solana: Phantom connect + Jupiter
+ * read-only quotes. No real trades, no money movement, no secrets.
+ */
+'use strict';
+
+const E = window.TailSqueezeEngine;
+const CFG = window.TailSqueezeConfig;
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+const $ = (sel, el) => (el || document).querySelector(sel);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const nowMs = () => Date.now();
+const truncAddr = (a) => (a ? a.slice(0, 4) + '…' + a.slice(-4) : '');
+
+function storeGet(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v == null ? fallback : JSON.parse(v);
+  } catch (_) { return fallback; }
+}
+function storeSet(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* storage full/blocked */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* state                                                               */
+/* ------------------------------------------------------------------ */
+const state = {
+  settings: Object.assign({ apiKey: '', keyKind: 'demo' }, storeGet('ts_settings', {})),
+  wallet: null,            // { address, source: 'adapter'|'phantom'|'demo' }
+  markets: [],             // /coins/markets rows (top 250 by volume)
+  marketsAt: 0,
+  trending: [],            // [{id,name,symbol,market_cap_rank}]
+  coins: new Map(),        // id -> { meta, analysis, source, tab, scannedAt }
+  scan: { running: false, done: 0, total: 0, error: '' },
+  stockMarkets: [],        // xStocks markets rows (Tab 2)
+  stocksScan: { running: false, done: 0, total: 0, error: '', started: false },
+  fresh: { coins: [], pools: [] }, // Tab 3 (snapshot flags + live re-checks)
+  freshLiveStarted: false,
+  lastTab: 'squeezes',     // 'squeezes' | 'stocks' | 'fresh' (back-link context)
+  filter: 'all',
+  query: '',
+  paper: { pot: CFG.paper.potStartUsd, open: [], closed: [] },
+  watchlist: new Set(storeGet('ts_watch_anon', [])),
+  jupiter: {},             // coinId -> { mint, quote, at, error }
+  coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
+};
+
+function walletKey() { return state.wallet ? state.wallet.address : 'anon'; }
+function paperKey() { return 'ts_paper_' + walletKey(); }
+function watchKey() { return 'ts_watch_' + walletKey(); }
+
+function loadPaper() {
+  const saved = storeGet(paperKey(), null);
+  state.paper = saved || { pot: CFG.paper.potStartUsd, open: [], closed: [] };
+  state.watchlist = new Set(storeGet(watchKey(), []));
+}
+function savePaper() {
+  storeSet(paperKey(), state.paper);
+  storeSet(watchKey(), [...state.watchlist]);
+}
+loadPaper();
+
+/* ------------------------------------------------------------------ */
+/* CoinGecko client — queued, cached, key-aware, rate-limit polite     */
+/* ------------------------------------------------------------------ */
+let lastCallAt = 0;
+function callGap() {
+  return state.settings.apiKey ? CFG.scan.callGapMsWithKey : CFG.scan.callGapMsNoKey;
+}
+
+async function cgFetch(path, { retries = 2 } = {}) {
+  const gap = callGap();
+  const wait = gap - (nowMs() - lastCallAt);
+  if (wait > 0) await sleep(wait);
+  lastCallAt = nowMs();
+  const headers = { Accept: 'application/json' };
+  // Host follows the key: Pro/Analyst keys go to pro-api.coingecko.com,
+  // demo/free keys (or no key) go to api.coingecko.com.
+  const base = state.settings.apiKey && state.settings.keyKind === 'pro'
+    ? CFG.coingecko.proBase : CFG.coingecko.base;
+  if (state.settings.apiKey) {
+    headers[state.settings.keyKind === 'pro' ? 'x-cg-pro-api-key' : 'x-cg-demo-api-key'] =
+      state.settings.apiKey;
+  }
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const res = await fetch(base + path, { headers });
+    if (res.status === 429) {
+      const retryAfter = parseInt(res.headers.get('Retry-After') || '20', 10);
+      if (attempt < retries) { await sleep(Math.min(retryAfter, 60) * 1000); continue; }
+      throw new Error('CoinGecko rate limit (429). Free tier allows ~10–30 calls/min — wait a minute and press Scan again.');
+    }
+    if (!res.ok) throw new Error('CoinGecko error ' + res.status + ' on ' + path);
+    return res.json();
+  }
+  throw new Error('CoinGecko request failed');
+}
+
+function cacheGet(key, ttlMs) {
+  const row = storeGet(key, null);
+  if (!row || !row.at || nowMs() - row.at > ttlMs) return null;
+  return row.data;
+}
+function cacheSet(key, data) { storeSet(key, { at: nowMs(), data }); }
+
+async function fetchMarkets() {
+  const cached = cacheGet('ts_cache_markets', CFG.scan.marketsTtlMs);
+  if (cached) { state.markets = cached; state.marketsAt = nowMs(); return cached; }
+  const rows = await cgFetch(
+    '/coins/markets?vs_currency=usd&order=volume_desc&per_page=250&page=1&price_change_percentage=24h');
+  state.markets = rows;
+  state.marketsAt = nowMs();
+  cacheSet('ts_cache_markets', rows);
+  return rows;
+}
+
+async function fetchTrending() {
+  const data = await cgFetch('/search/trending');
+  state.trending = (data.coins || []).map((c) => ({
+    id: c.item.id, name: c.item.name, symbol: c.item.symbol,
+    market_cap_rank: c.item.market_cap_rank || null,
+  }));
+  return state.trending;
+}
+
+async function fetchOhlc(id) {
+  const key = 'ts_ohlc_' + id;
+  const cached = cacheGet(key, CFG.scan.cacheTtlMs);
+  if (cached) return { candles: cached, source: 'cached' };
+  const candles = await cgFetch(`/coins/${encodeURIComponent(id)}/ohlc?vs_currency=usd&days=${CFG.scan.ohlcDays}`);
+  cacheSet(key, candles);
+  return { candles, source: 'live' };
+}
+
+async function fetchMarketChart(id) {
+  // Fallback history when /ohlc is unavailable: closes only, ATR is proxied.
+  const data = await cgFetch(`/coins/${encodeURIComponent(id)}/market_chart?vs_currency=usd&days=${CFG.scan.ohlcDays}&interval=daily`);
+  return (data.prices || []).map(([ts, price]) => [ts, price, price, price, price]);
+}
+
+async function fetchCoinDetail(id) {
+  if (state.coinDetail[id]) return state.coinDetail[id];
+  const cached = cacheGet('ts_detail_' + id, CFG.scan.cacheTtlMs);
+  if (cached) { state.coinDetail[id] = cached; return cached; }
+  const d = await cgFetch(`/coins/${encodeURIComponent(id)}?localization=false&tickers=false&market_data=false&community_data=false&developer_data=false`);
+  state.coinDetail[id] = d;
+  cacheSet('ts_detail_' + id, d);
+  return d;
+}
+
+/* ------------------------------------------------------------------ */
+/* Jupiter — read-only swap quotes (no execution, no signing)          */
+/* ------------------------------------------------------------------ */
+async function jupiterQuote(inputMint, outputMint, amount) {
+  const qs = new URLSearchParams({
+    inputMint, outputMint, amount: String(amount), slippageBps: '50',
+  });
+  for (const base of [CFG.jupiter.quoteV1, CFG.jupiter.quoteV6]) {
+    try {
+      const res = await fetch(base + '?' + qs.toString());
+      if (!res.ok) continue;
+      const q = await res.json();
+      if (q && q.outAmount) return { ...q, endpoint: base };
+    } catch (_) { /* try next endpoint */ }
+  }
+  return null;
+}
+
+async function jupiterTokenDecimals(mint) {
+  try {
+    const res = await fetch(CFG.jupiter.tokenInfo + '/' + mint);
+    if (!res.ok) return null;
+    const t = await res.json();
+    return typeof t.decimals === 'number' ? t.decimals : null;
+  } catch (_) { return null; }
+}
+
+function humanAmount(raw, decimals) {
+  if (decimals == null) return null;
+  return Number(raw) / Math.pow(10, decimals);
+}
+
+/** Load (and cache in state) a SOL -> token preview quote for a coin. */
+async function loadJupiterFor(coinId) {
+  if (state.jupiter[coinId]) return state.jupiter[coinId];
+  const entry = { at: nowMs(), mint: null, quote: null, error: '' };
+  state.jupiter[coinId] = entry;
+  try {
+    const detail = await fetchCoinDetail(coinId);
+    const mint = detail && detail.platforms ? detail.platforms.solana : null;
+    entry.mint = mint || null;
+    if (!mint) {
+      // No Solana contract on CoinGecko: fall back to a SOL -> USDC quote
+      // so the panel still shows a real Jupiter price.
+      const q = await jupiterQuote(CFG.jupiter.solMint, CFG.jupiter.usdcMint, CFG.jupiter.quoteSolLamports);
+      entry.quote = q ? { ...q, outDecimals: 6, outSymbol: 'USDC', fallback: true } : null;
+      if (!q) entry.error = 'Jupiter quote unavailable right now.';
+      return entry;
+    }
+    const q = await jupiterQuote(CFG.jupiter.solMint, mint, CFG.jupiter.quoteSolLamports);
+    if (!q) { entry.error = 'Jupiter quote unavailable right now.'; return entry; }
+    const decimals = await jupiterTokenDecimals(mint);
+    const meta = state.coins.get(coinId);
+    entry.quote = {
+      ...q, outDecimals: decimals,
+      outSymbol: meta ? (meta.meta.symbol || '').toUpperCase() : '',
+      fallback: false,
+    };
+    return entry;
+  } catch (err) {
+    entry.error = 'Jupiter quote failed: ' + err.message;
+    return entry;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Phantom / Solana wallet                                             */
+/* ------------------------------------------------------------------ */
+async function connectWallet() {
+  // 1) Try the official Solana Wallet Adapter (PhantomWalletAdapter).
+  try {
+    const mod = await Promise.race([
+      import(CFG.solana.walletAdapterEsm),
+      sleep(6000).then(() => { throw new Error('adapter-timeout'); }),
+    ]);
+    const Adapter = mod.PhantomWalletAdapter;
+    if (Adapter) {
+      const adapter = new Adapter();
+      await adapter.connect();
+      const address = adapter.publicKey.toBase58();
+      state.wallet = { address, source: 'adapter' };
+      onWalletChanged();
+      return { ok: true, source: 'adapter' };
+    }
+  } catch (_) { /* fall through to injected provider */ }
+  // 2) Phantom's injected provider (window.solana) — same provider the
+  //    adapter wraps for Phantom.
+  try {
+    const provider = window.solana;
+    if (provider && provider.isPhantom) {
+      const resp = await provider.connect();
+      const address = resp.publicKey.toString();
+      state.wallet = { address, source: 'phantom' };
+      onWalletChanged();
+      return { ok: true, source: 'phantom' };
+    }
+  } catch (err) {
+    return { ok: false, error: 'Phantom connect was rejected or failed: ' + err.message };
+  }
+  return { ok: false, error: 'No Phantom wallet found in this browser. Install Phantom, or use demo mode below.' };
+}
+
+function connectDemo() {
+  let addr = storeGet('ts_demo_addr', null);
+  if (!addr) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    addr = 'demo-' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+    storeSet('ts_demo_addr', addr);
+  }
+  state.wallet = { address: addr, source: 'demo' };
+  onWalletChanged();
+  return { ok: true, source: 'demo' };
+}
+
+function disconnectWallet() {
+  state.wallet = null;
+  loadPaper(); // back to the anonymous device pot
+  render();
+}
+
+function onWalletChanged() {
+  loadPaper();
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* scan: universe -> OHLC -> squeeze analysis                          */
+/* ------------------------------------------------------------------ */
+function scanTargets() {
+  const byVol = state.markets
+    .filter((m) => !CFG.stableIds.has(m.id))
+    .slice(0, CFG.scan.topByVolume)
+    .map((m) => m.id);
+  const ids = [...byVol];
+  for (const t of state.trending) {
+    if (ids.length >= CFG.scan.topByVolume + CFG.scan.trendingMax) break;
+    if (!ids.includes(t.id) && !CFG.stableIds.has(t.id)) ids.push(t.id);
+  }
+  return ids;
+}
+
+function upsertCoin(id, analysis, source, tab) {
+  const meta = state.markets.find((m) => m.id === id)
+    || state.stockMarkets.find((m) => m.id === id)
+    || state.trending.find((t) => t.id === id)
+    || { id, name: id, symbol: id };
+  state.coins.set(id, {
+    meta: {
+      id, name: meta.name, symbol: (meta.symbol || '').toUpperCase(),
+      image: meta.image || '',
+      current_price: meta.current_price ?? (analysis ? analysis.price : null),
+      price_change_percentage_24h: meta.price_change_percentage_24h ?? null,
+      total_volume: meta.total_volume ?? null,
+      market_cap: meta.market_cap ?? null,
+      market_cap_rank: meta.market_cap_rank ?? null,
+    },
+    analysis, source, tab: tab || 'squeezes', scannedAt: nowMs(),
+  });
+}
+
+/** Load the bundled real CoinGecko snapshot (generated 2026-12-02) so the
+ *  page is useful instantly, then the live scan replaces cards one by one. */
+async function loadSampleSnapshot() {
+  try {
+    const res = await fetch('sample-data.json');
+    if (!res.ok) return false;
+    const snap = await res.json();
+    state.markets = (snap.markets || []).map((m) => ({
+      id: m.id, symbol: m.symbol, name: m.name, image: m.image,
+      current_price: m.current_price, market_cap_rank: m.market_cap_rank,
+      total_volume: m.total_volume, price_change_percentage_24h: m.price_change_percentage_24h,
+      market_cap: m.market_cap ?? null,
+    }));
+    state.trending = snap.trending || [];
+    for (const [id, ohlc] of Object.entries(snap.ohlc || {})) {
+      if (CFG.stableIds.has(id)) continue;
+      const a = E.analyse(ohlc);
+      if (a.ok) upsertCoin(id, a, 'snapshot', 'squeezes');
+    }
+    // Tab 2 — Stocks snapshot (xStocks OHLC, same engine).
+    state.stockMarkets = (snap.stocks?.markets || []).map((m) => ({
+      id: m.id, symbol: m.symbol, name: m.name, image: m.image,
+      current_price: m.current_price, market_cap_rank: m.market_cap_rank,
+      total_volume: m.total_volume, price_change_percentage_24h: m.price_change_percentage_24h,
+      market_cap: m.market_cap ?? null,
+    }));
+    for (const [id, ohlc] of Object.entries(snap.stocks?.ohlc || {})) {
+      const a = E.analyse(ohlc);
+      if (a.ok) upsertCoin(id, a, 'snapshot', 'stocks');
+    }
+    // Tab 3 — Fresh snapshot (trending rows + new pools, flags pre-checked).
+    state.fresh.coins = (snap.fresh?.coins || []).map((c) => ({
+      ...c, flags: E.freshFlags({
+        volume24h: c.total_volume ?? null, marketCap: c.market_cap ?? null,
+        reserveUsd: c.snapshot_flags?.reserve_usd ?? null,
+        top10Pct: c.snapshot_flags?.top10_pct ?? null,
+      }),
+      flagsSource: 'snapshot', mint: null, liveChecking: false,
+    }));
+    state.fresh.pools = (snap.fresh?.pools || []).map((p) => ({
+      ...p, flags: E.freshFlags({
+        volume24h: p.volume_h24_usd ?? null, marketCap: null,
+        reserveUsd: p.snapshot_flags?.reserve_usd ?? p.reserve_usd ?? null,
+        top10Pct: p.snapshot_flags?.top10_pct ?? null,
+      }),
+      flagsSource: 'snapshot', liveChecking: false,
+    }));
+    return true;
+  } catch (_) { return false; }
+}
+
+async function runLiveScan() {
+  if (state.scan.running) return;
+  state.scan = { running: true, done: 0, total: 0, error: '' };
+  render();
+  try {
+    await fetchMarkets();
+    try { await fetchTrending(); } catch (_) { /* trending is a bonus, not fatal */ }
+    const ids = scanTargets();
+    state.scan.total = ids.length;
+    render();
+    for (const id of ids) {
+      try {
+        let candles, source;
+        try {
+          ({ candles, source } = await fetchOhlc(id));
+        } catch (_) {
+          candles = await fetchMarketChart(id);
+          source = 'live';
+        }
+        const a = E.analyse(candles);
+        if (a.ok) upsertCoin(id, a, source);
+      } catch (err) {
+        state.scan.error = 'Some coins failed to load (' + err.message + '). Showing what scanned so far.';
+      }
+      state.scan.done++;
+      render();
+    }
+  } catch (err) {
+    state.scan.error = 'Live scan failed: ' + err.message;
+  }
+  state.scan.running = false;
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* Tab 2 — Stocks: same engine, xStocks universe                       */
+/* ------------------------------------------------------------------ */
+async function fetchStockMarkets() {
+  const cached = cacheGet('ts_cache_stock_markets', CFG.scan.marketsTtlMs);
+  if (cached) { state.stockMarkets = cached; return cached; }
+  const rows = await cgFetch(
+    `/coins/markets?vs_currency=usd&category=${CFG.stocks.category}&order=volume_desc&per_page=20&page=1&price_change_percentage=24h`);
+  state.stockMarkets = rows;
+  cacheSet('ts_cache_stock_markets', rows);
+  return rows;
+}
+
+async function runStockScan() {
+  if (state.stocksScan.running) return;
+  state.stocksScan = { running: true, done: 0, total: 0, error: '', started: true };
+  render();
+  try {
+    await fetchStockMarkets();
+    const ids = state.stockMarkets
+      .filter((m) => !CFG.stableIds.has(m.id))
+      .slice(0, CFG.stocks.topByVolume)
+      .map((m) => m.id);
+    state.stocksScan.total = ids.length;
+    render();
+    for (const id of ids) {
+      try {
+        let candles, source;
+        try {
+          ({ candles, source } = await fetchOhlc(id));
+        } catch (_) {
+          candles = await fetchMarketChart(id);
+          source = 'live';
+        }
+        const a = E.analyse(candles);
+        if (a.ok) upsertCoin(id, a, source, 'stocks');
+      } catch (err) {
+        state.stocksScan.error = 'Some stocks failed to load (' + err.message + '). Showing what scanned so far.';
+      }
+      state.stocksScan.done++;
+      render();
+    }
+  } catch (err) {
+    state.stocksScan.error = 'Stocks scan failed: ' + err.message;
+  }
+  state.stocksScan.running = false;
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* Tab 3 — Fresh: live safety-flag re-checks (GeckoTerminal + Solana   */
+/* RPC). Both are free and keyless. Any failure leaves the flag as      */
+/* Unknown — never a fake Pass.                                         */
+/* ------------------------------------------------------------------ */
+async function geckoToken(mint) {
+  const res = await fetch(`${CFG.geckoterminal.base}/networks/${CFG.geckoterminal.network}/tokens/${mint}`);
+  if (!res.ok) throw new Error('GeckoTerminal ' + res.status);
+  const d = await res.json();
+  const a = d.data.attributes;
+  return {
+    reserveUsd: parseFloat(a.total_reserve_in_usd) || null,
+    supply: parseFloat(a.normalized_total_supply) || null,
+  };
+}
+
+async function rpcTop10Share(mint, supply) {
+  const res = await fetch(CFG.solanaRpc, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1,
+      method: 'getTokenLargestAccounts', params: [mint],
+    }),
+  });
+  if (!res.ok) throw new Error('Solana RPC ' + res.status);
+  const d = await res.json();
+  const vals = (d.result && d.result.value) || [];
+  if (!vals.length || !supply) return null;
+  const top10 = vals.slice(0, 10).reduce((s, v) => s + (v.uiAmount || 0), 0);
+  return (top10 / supply) * 100;
+}
+
+/** Re-check one fresh coin's flags live (needs its Solana mint). */
+async function recheckFreshCoin(coin) {
+  if (coin.liveChecking) return;
+  coin.liveChecking = true;
+  render();
+  try {
+    if (!coin.mint) {
+      const detail = await fetchCoinDetail(coin.id);
+      coin.mint = (detail.platforms && detail.platforms.solana) || null;
+    }
+    let reserveUsd = coin.snapshot_flags?.reserve_usd ?? null;
+    let top10Pct = coin.snapshot_flags?.top10_pct ?? null;
+    if (coin.mint) {
+      try {
+        const gt = await geckoToken(coin.mint);
+        if (gt.reserveUsd != null) reserveUsd = gt.reserveUsd;
+        try { top10Pct = await rpcTop10Share(coin.mint, gt.supply); } catch (_) { /* stays snapshot/unknown */ }
+      } catch (_) { /* keep snapshot values */ }
+    }
+    coin.flags = E.freshFlags({
+      volume24h: coin.total_volume ?? null, marketCap: coin.market_cap ?? null,
+      reserveUsd, top10Pct,
+    });
+    coin.flagsSource = 'live';
+  } catch (_) { /* keep snapshot flags */ }
+  coin.liveChecking = false;
+  render();
+}
+
+/** Re-check one fresh pool's flags live. */
+async function recheckFreshPool(pool) {
+  if (pool.liveChecking || !pool.mint) return;
+  pool.liveChecking = true;
+  render();
+  try {
+    const gt = await geckoToken(pool.mint);
+    let top10Pct = pool.snapshot_flags?.top10_pct ?? null;
+    try { top10Pct = await rpcTop10Share(pool.mint, gt.supply); } catch (_) { /* keep snapshot */ }
+    pool.flags = E.freshFlags({
+      volume24h: pool.volume_h24_usd ?? null, marketCap: null,
+      reserveUsd: gt.reserveUsd ?? pool.reserve_usd ?? null, top10Pct,
+    });
+    pool.flagsSource = 'live';
+  } catch (_) { /* keep snapshot flags */ }
+  pool.liveChecking = false;
+  render();
+}
+
+/** First Fresh open: re-check pools one by one, in the background. */
+async function ensureFreshLive() {
+  if (state.freshLiveStarted) return;
+  state.freshLiveStarted = true;
+  for (const pool of state.fresh.pools) {
+    await recheckFreshPool(pool);
+    await sleep(1200); // be polite to the free APIs
+  }
+}
+
+async function refreshPrices() {
+  try {
+    await fetchMarkets();
+    const updateFrom = (rows) => {
+      for (const row of rows) {
+        const c = state.coins.get(row.id);
+        if (c) {
+          c.meta.current_price = row.current_price;
+          c.meta.price_change_percentage_24h = row.price_change_percentage_24h;
+        }
+      }
+    };
+    updateFrom(state.markets);
+    try { updateFrom(await fetchStockMarkets()); } catch (_) { /* stocks refresh is a bonus */ }
+    evaluatePaperTrades();
+    render();
+  } catch (_) { /* silent: next refresh retries */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* paper trades — $100 virtual pot, 1% risk, TP +2R / SL -1R           */
+/* ------------------------------------------------------------------ */
+function trackRecord() {
+  const closed = state.paper.closed;
+  const wins = closed.filter((t) => t.r > 0).length;
+  const losses = closed.filter((t) => t.r < 0).length;
+  const totalR = closed.reduce((s, t) => s + (t.r || 0), 0);
+  return {
+    trades: closed.length, wins, losses, totalR,
+    winRate: closed.length ? (100 * wins) / closed.length : null,
+    pot: state.paper.pot,
+  };
+}
+
+function openPaperTrade(coinId, direction) {
+  const c = state.coins.get(coinId);
+  if (!c || !c.analysis) return { ok: false, error: 'No squeeze data for this coin yet.' };
+  if (state.paper.open.length >= 10) return { ok: false, error: 'You already have 10 open paper trades — close some first.' };
+  const a = c.analysis;
+  const side = direction === 'down' ? a.plan.short : a.plan.long;
+  const trade = {
+    id: 'pt-' + nowMs().toString(36) + '-' + Math.floor(Math.random() * 1e4),
+    coinId, symbol: c.meta.symbol, name: c.meta.name,
+    direction, entry: side.entry, stop: side.stop, target: side.target,
+    sizeCoins: side.sizeCoins, riskUsd: E.RISK_PER_TRADE_USD,
+    openedAt: nowMs(), status: 'open', openPrice: a.price,
+  };
+  state.paper.open.push(trade);
+  savePaper();
+  return { ok: true, trade };
+}
+
+function closePaperTrade(trade, exitPrice, reason) {
+  trade.status = 'closed';
+  trade.exitPrice = exitPrice;
+  trade.closedAt = nowMs();
+  trade.closeReason = reason;
+  const won = reason === 'target';
+  trade.r = won ? 2 : -1;
+  trade.pnlUsd = won ? 2 : -1;
+  state.paper.pot = Math.max(0, +(state.paper.pot + trade.pnlUsd).toFixed(2));
+  state.paper.open = state.paper.open.filter((t) => t.id !== trade.id);
+  state.paper.closed.unshift(trade);
+  savePaper();
+}
+
+/** Check open paper trades against live CoinGecko prices. */
+function evaluatePaperTrades() {
+  if (!state.paper.open.length) return;
+  for (const t of [...state.paper.open]) {
+    const c = state.coins.get(t.coinId);
+    const price = c && c.meta.current_price != null ? c.meta.current_price : null;
+    if (price == null) continue;
+    if (t.direction === 'up') {
+      if (price <= t.stop) closePaperTrade(t, price, 'stop');
+      else if (price >= t.target) closePaperTrade(t, price, 'target');
+    } else {
+      if (price >= t.stop) closePaperTrade(t, price, 'stop');
+      else if (price <= t.target) closePaperTrade(t, price, 'target');
+    }
+  }
+}
+
+function resetPaperPot() {
+  state.paper = { pot: CFG.paper.potStartUsd, open: [], closed: [] };
+  savePaper();
+  render();
+}
+
+/* ------------------------------------------------------------------ */
+/* sorting / filtering                                                 */
+/* ------------------------------------------------------------------ */
+function stateRank(a) {
+  return a.state === 'ready' ? 0 : a.state === 'coiling' ? 1 : 2;
+}
+
+function visibleCoins(tab) {
+  const rows = [...state.coins.values()].filter((c) => c.analysis && c.tab === (tab || 'squeezes'));
+  const q = state.query.trim().toLowerCase();
+  const filtered = rows.filter((c) => {
+    if (state.filter !== 'all' && c.analysis.state !== state.filter) return false;
+    if (q && !(c.meta.name.toLowerCase().includes(q) || c.meta.symbol.toLowerCase().includes(q))) return false;
+    return true;
+  });
+  filtered.sort((x, y) => {
+    const r = stateRank(x.analysis) - stateRank(y.analysis);
+    if (r) return r;
+    return y.analysis.squeezeStrength - x.analysis.squeezeStrength;
+  });
+  return filtered;
+}
+
+function counts(tab) {
+  const c = { coiling: 0, ready: 0, cooling: 0 };
+  for (const coin of state.coins.values()) {
+    if (coin.tab !== (tab || 'squeezes')) continue;
+    if (coin.analysis && c[coin.analysis.state] != null) c[coin.analysis.state]++;
+  }
+  return c;
+}
+
+/* ------------------------------------------------------------------ */
+/* rendering                                                           */
+/* ------------------------------------------------------------------ */
+function sourceBadge(source) {
+  return source === 'live' ? '<span class="badge badge-live">Live · CoinGecko</span>'
+    : source === 'cached' ? '<span class="badge badge-cached">Cached · CoinGecko</span>'
+    : '<span class="badge badge-snap">Snapshot · Dec 2</span>';
+}
+
+function changeHtml(pct) {
+  if (pct == null) return '';
+  const cls = pct >= 0 ? 'up' : 'down';
+  const sign = pct >= 0 ? '+' : '';
+  return `<span class="chg ${cls}">${sign}${pct.toFixed(1)}% today</span>`;
+}
+
+function cardHtml(c) {
+  const a = c.analysis;
+  const m = c.meta;
+  const watched = state.watchlist.has(m.id);
+  const plan = a.direction === 'down' ? a.plan.short : a.plan.long;
+  const dirWord = a.direction === 'up' ? 'up' : a.direction === 'down' ? 'down' : 'either way';
+  const nextLine = a.state === 'coiling'
+    ? `If it wakes up, it usually makes a big move ${dirWord} — nobody knows which way until it breaks out.`
+    : a.state === 'ready'
+      ? (a.direction === 'up'
+        ? 'It just broke upwards out of its quiet spell. If the move holds, it can run further.'
+        : a.direction === 'down'
+          ? 'It just broke downwards out of its quiet spell. If the move holds, it can fall further.'
+          : 'Its quiet spell just ended and it is starting to move. The direction is not settled yet.')
+      : 'No quiet spell here right now — the price is swinging widely, so there is no setup to trade.';
+  const otherSide = a.direction === 'down' ? a.plan.long : a.plan.short;
+  return `
+  <article class="card state-${a.state}">
+    <div class="card-top">
+      <div class="coin-id">
+        ${m.image ? `<img class="coin-img" src="${esc(m.image)}" alt="" loading="lazy" onerror="this.style.display='none'">` : ''}
+        <div><div class="coin-name">${esc(m.name)}</div>
+        <div class="coin-sym">${esc(m.symbol)} · #${m.market_cap_rank || '—'}</div></div>
+      </div>
+      <button class="star ${watched ? 'on' : ''}" data-watch="${esc(m.id)}" title="Watchlist">${watched ? '★' : '☆'}</button>
+    </div>
+    <div class="state-row"><span class="state-badge state-${a.state}">${E.stateLabel(a.state)}</span>${sourceBadge(c.source)}${c.tab === 'stocks' ? '<span class="badge">Tokenised stock · Solana</span>' : ''}</div>
+    <div class="price-row"><span class="price">${E.fmtPrice(a.price)}</span>${changeHtml(m.price_change_percentage_24h)}</div>
+    <p class="blurb">${esc(E.stateBlurb(a))}</p>
+    <p class="next">${esc(nextLine)}</p>
+    <div class="money">
+      <div><span class="money-label">If wrong, you lose about</span><strong class="lose">${E.fmtUsd(plan.loseUsd)}</strong></div>
+      <div><span class="money-label">If right, you make about</span><strong class="win">${E.fmtUsd(plan.winUsd)}</strong></div>
+    </div>
+    <p class="pot-note">On a $100 play pot, risking $1 per trade. No real money.</p>
+    <details class="details">
+      <summary>See the exact prices</summary>
+      <dl>
+        <dt>Entry (the breakout price)</dt><dd>${E.fmtPrice(plan.entry)}</dd>
+        <dt>Get out if wrong (stop)</dt><dd>${E.fmtPrice(plan.stop)}</dd>
+        <dt>Take profit if right (target)</dt><dd>${E.fmtPrice(plan.target)}</dd>
+        <dt>Other side, if it breaks ${a.direction === 'down' ? 'up' : 'down'} instead</dt>
+        <dd>Entry ${E.fmtPrice(otherSide.entry)} · stop ${E.fmtPrice(otherSide.stop)} · target ${E.fmtPrice(otherSide.target)}</dd>
+        <dt>How tight is the coil?</dt><dd>Bandwidth in the tightest ${Math.round(a.bandwidthPct * 100)}% of the last 30 days (4-hour candles)</dd>
+      </dl>
+    </details>
+    <div class="card-actions">
+      <button class="btn btn-primary" data-trade="${esc(m.id)}" data-dir="${a.direction || 'up'}">Paper trade this</button>
+      <a class="btn btn-ghost" href="#/coin/${esc(m.id)}">Details</a>
+    </div>
+  </article>`;
+}
+
+function tabBar(active) {
+  return `<nav class="tabs" aria-label="Tabs">
+    <a href="#/" class="tab ${active === 'squeezes' ? 'on' : ''}">Squeezes</a>
+    <a href="#/stocks" class="tab ${active === 'stocks' ? 'on' : ''}">Stocks</a>
+    <a href="#/fresh" class="tab ${active === 'fresh' ? 'on' : ''}">Fresh</a>
+  </nav>`;
+}
+
+function renderHome(tab) {
+  tab = tab || 'squeezes';
+  const isStocks = tab === 'stocks';
+  const list = visibleCoins(tab);
+  const n = counts(tab);
+  const scan = isStocks ? state.stocksScan : state.scan;
+  const scanBtnId = isStocks ? 'scan-stocks-btn' : 'scan-btn';
+  return `
+  ${tabBar(tab)}
+  <section class="hero">
+    <h1>${isStocks ? 'Quiet stocks, before they move.' : 'Quiet coins, before they move.'}</h1>
+    <p class="lede">${isStocks
+      ? 'The same squeeze check, on tokenised US stocks that live on Solana (xStocks): Tesla, Apple, Nvidia and friends. Same plain-English cards, same $100 play pot. Prices come from CoinGecko.'
+      : 'TailSqueeze watches the 250 biggest coins (plus what\'s trending) for the quiet-before-the-move pattern, then tells you in plain English what to do — with play money only. Prices come from CoinGecko.'}</p>
+    <div class="pot-chip">Your play pot: <strong>$${state.paper.pot.toFixed(2)}</strong> · ${state.paper.open.length} open paper trade(s)</div>
+  </section>
+  <section class="toolbar">
+    <div class="filters" role="tablist">
+      ${['all', 'ready', 'coiling', 'cooling'].map((f) => `
+        <button class="chip ${state.filter === f ? 'on' : ''}" data-filter="${f}">${f === 'all' ? 'All' : E.stateLabel(f)}${f !== 'all' ? ` (${n[f]})` : ''}</button>`).join('')}
+    </div>
+    <input id="search" type="search" placeholder="Search…" value="${esc(state.query)}" aria-label="Search">
+    <button class="btn btn-primary" id="${scanBtnId}" ${scan.running ? 'disabled' : ''}>${scan.running ? 'Scanning…' : 'Scan live now'}</button>
+  </section>
+  ${scan.running && scan.total > 0 ? `<div class="progress"><div class="bar" style="width:${Math.round(100 * scan.done / scan.total)}%"></div></div>
+  <p class="muted">Scanning CoinGecko, ${scan.done} of ${scan.total} checked… (free tier: about 1 per second)</p>` : ''}
+  ${scan.error ? `<p class="error">${esc(scan.error)}</p>` : ''}
+  <p class="muted">Sorted: breaking out first, then tightest coils. ${list.length} ${isStocks ? 'stocks' : 'coins'} analysed.</p>
+  <div class="grid">${list.length ? list.map(cardHtml).join('') : '<p class="muted">No matches yet — the scan is still running, or try clearing the search.</p>'}</div>`;
+}
+
+function fmtAgo(iso) {
+  if (!iso) return '—';
+  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+  return Math.floor(s / 86400) + ' d ago';
+}
+
+function flagHtml(label, flag) {
+  const icon = { pass: '✓', caution: '!', risky: '✕', unknown: '?' }[flag.level] || '?';
+  return `<div class="flag flag-${flag.level}"><span class="flag-icon">${icon}</span>
+    <div><strong>${label}</strong><span>${esc(flag.text)}</span></div></div>`;
+}
+
+function verdictHtml(flags, source) {
+  const v = flags.verdict;
+  return `<p class="verdict verdict-${v.level}">${esc(v.text)}</p>
+    <p class="muted">Flags ${source === 'live' ? 're-checked live just now' : 'from the Dec 2 snapshot — tap “Recheck live” for fresh numbers'}.</p>`;
+}
+
+function renderFresh() {
+  const pools = state.fresh.pools;
+  const coins = state.fresh.coins;
+  const poolRows = pools.map((p) => `
+    <article class="fresh-row">
+      <div class="fresh-head">
+        <div><div class="coin-name">${esc(p.name)}</div>
+        <div class="coin-sym">New pool · ${fmtAgo(p.created_at)} · ${E.fmtPrice(p.price_usd)} · ${E.fmtCompact(p.reserve_usd)} pooled</div></div>
+        <button class="btn btn-ghost" data-recheck-pool="${esc(p.mint)}" ${p.liveChecking ? 'disabled' : ''}>${p.liveChecking ? 'Checking…' : 'Recheck live'}</button>
+      </div>
+      <div class="flags">
+        ${flagHtml('Liquidity', p.flags.liquidity)}
+        ${flagHtml('Top holders', p.flags.holders)}
+        ${flagHtml('Volume', p.flags.volume)}
+      </div>
+      ${verdictHtml(p.flags, p.flagsSource)}
+    </article>`).join('');
+  const coinRows = coins.map((c) => {
+    const inApp = state.coins.get(c.id);
+    return `
+    <article class="fresh-row">
+      <div class="fresh-head">
+        <div><div class="coin-name">${esc(c.name)} <span class="coin-sym">${esc((c.symbol || '').toUpperCase())}</span></div>
+        <div class="coin-sym">${E.fmtPrice(c.current_price)} · ${E.fmtCompact(c.total_volume)} traded in 24h</div></div>
+        <div class="fresh-actions">
+          <button class="btn btn-ghost" data-recheck-coin="${esc(c.id)}" ${c.liveChecking ? 'disabled' : ''}>${c.liveChecking ? 'Checking…' : 'Recheck live'}</button>
+          ${inApp ? `<a class="btn btn-ghost" href="#/coin/${esc(c.id)}">Details</a>` : ''}
+        </div>
+      </div>
+      <div class="flags">
+        ${flagHtml('Liquidity', c.flags.liquidity)}
+        ${flagHtml('Top holders', c.flags.holders)}
+        ${flagHtml('Volume', c.flags.volume)}
+      </div>
+      ${verdictHtml(c.flags, c.flagsSource)}
+    </article>`;
+  }).join('');
+  return `
+  ${tabBar('fresh')}
+  <h1>Fresh on Solana — new launches, checked first.</h1>
+  <p class="lede">Brand-new pools and trending long-tail coins, with three safety checks
+  up front — before any squeeze talk. A flag is a smell test, not a verdict:
+  “Unknown” means the check could not run, not that it passed.</p>
+  <ul class="muted">
+    <li><strong>Liquidity:</strong> pooled money on GeckoTerminal — can you actually sell?</li>
+    <li><strong>Top holders:</strong> Solana RPC — how much do the biggest 10 wallets own?</li>
+    <li><strong>Volume:</strong> CoinGecko 24h trading — is anyone actually trading it?</li>
+  </ul>
+  <h2>Just launched (new Solana pools)</h2>
+  ${pools.length ? poolRows : '<p class="muted">No new pools in the snapshot yet — open this tab after a live refresh.</p>'}
+  <h2>Trending long-tail coins</h2>
+  ${coins.length ? coinRows : '<p class="muted">Nothing trending right now.</p>'}
+  <p class="muted">New launches are the riskiest corner of crypto. Most go to zero.
+  TailSqueeze never paper-trades Fresh coins automatically — watch the flags, then decide.</p>`;
+}
+
+function renderCoin(id) {
+  const c = state.coins.get(id);
+  if (!c || !c.analysis) return `<p class="muted">No data for this coin yet. <a href="#/">Back to today's squeezes</a></p>`;
+  const a = c.analysis, m = c.meta;
+  const j = state.jupiter[id];
+  let jHtml = '<p class="muted">Loading Jupiter quote…</p>';
+  if (j) {
+    if (j.error) jHtml = `<p class="muted">${esc(j.error)}</p>`;
+    else if (j.quote) {
+      const out = humanAmount(j.quote.outAmount, j.quote.outDecimals);
+      const impact = j.quote.priceImpactPct != null ? (parseFloat(j.quote.priceImpactPct) * 100).toFixed(3) : '—';
+      jHtml = `<p><strong>0.1 SOL → ${out != null ? out.toLocaleString('en-US', { maximumFractionDigits: 4 }) + ' ' + esc(j.quote.outSymbol || '') : j.quote.outAmount + ' (raw units)'}</strong>
+        · price impact ${impact}% · via Jupiter (read-only preview)</p>
+        ${j.quote.fallback ? '<p class="muted">This coin has no Solana contract listed on CoinGecko, so the preview shows SOL → USDC instead.</p>' : ''}
+        <p class="muted">No swap happens here. This is a price preview only — TailSqueeze never signs or sends a transaction.</p>`;
+    }
+  }
+  return `
+  <p><a href="#/${state.lastTab === 'squeezes' ? '' : state.lastTab}">&larr; Back to ${state.lastTab === 'stocks' ? 'Stocks' : state.lastTab === 'fresh' ? 'Fresh' : 'today\'s squeezes'}</a></p>
+  <section class="detail">
+    <div class="coin-id">
+      ${m.image ? `<img class="coin-img big" src="${esc(m.image)}" alt="" onerror="this.style.display='none'">` : ''}
+      <div><h1>${esc(m.name)} <span class="coin-sym">${esc(m.symbol)}</span></h1>
+      <div class="state-row"><span class="state-badge state-${a.state}">${E.stateLabel(a.state)}</span>${sourceBadge(c.source)}${c.tab === 'stocks' ? '<span class="badge">Tokenised stock · Solana</span>' : ''}</div></div>
+    </div>
+    <div class="price-row big"><span class="price">${E.fmtPrice(a.price)}</span>${changeHtml(m.price_change_percentage_24h)}</div>
+    <p class="blurb">${esc(E.stateBlurb(a))}</p>
+    <canvas id="chart" width="860" height="300" aria-label="Price chart with Bollinger bands"></canvas>
+    <p class="muted">4-hour candles, last 30 days. The two grey lines are the range the price has been stuck inside — a close outside them is the breakout.</p>
+    <h2>Your plan on a $100 play pot</h2>
+    <div class="plan-grid">
+      <div class="plan"><h3>If it goes up</h3>
+        <dl><dt>Entry</dt><dd>${E.fmtPrice(a.plan.long.entry)}</dd><dt>Get out if wrong</dt><dd>${E.fmtPrice(a.plan.long.stop)}</dd><dt>Take profit if right</dt><dd>${E.fmtPrice(a.plan.long.target)}</dd></dl>
+        <button class="btn btn-primary" data-trade="${esc(m.id)}" data-dir="up">Paper trade up — risk $1</button></div>
+      <div class="plan"><h3>If it goes down</h3>
+        <dl><dt>Entry</dt><dd>${E.fmtPrice(a.plan.short.entry)}</dd><dt>Get out if wrong</dt><dd>${E.fmtPrice(a.plan.short.stop)}</dd><dt>Take profit if right</dt><dd>${E.fmtPrice(a.plan.short.target)}</dd></dl>
+        <button class="btn btn-primary" data-trade="${esc(m.id)}" data-dir="down">Paper trade down — risk $1</button></div>
+    </div>
+    <h2>Swap preview on Solana (Jupiter)</h2>
+    ${jHtml}
+    <p class="muted">Solana contract: ${j && j.mint ? `<code>${esc(j.mint.slice(0, 8))}…${esc(j.mint.slice(-4))}</code> (from CoinGecko)` : 'not listed on CoinGecko for this coin'}</p>
+  </section>`;
+}
+
+function renderTrades() {
+  const r = trackRecord();
+  const openRows = state.paper.open.map((t) => {
+    const c = state.coins.get(t.coinId);
+    const price = c && c.meta.current_price != null ? c.meta.current_price : null;
+    return `<tr><td>${esc(t.name)}</td><td>${t.direction === 'up' ? 'Up' : 'Down'}</td>
+      <td>${E.fmtPrice(t.entry)}</td><td>${price != null ? E.fmtPrice(price) : '—'}</td>
+      <td>${E.fmtPrice(t.stop)}</td><td>${E.fmtPrice(t.target)}</td>
+      <td><button class="btn btn-ghost" data-close-trade="${esc(t.id)}">Close now</button></td></tr>`;
+  }).join('');
+  const closedRows = state.paper.closed.map((t) => `
+    <tr><td>${esc(t.name)}</td><td>${t.direction === 'up' ? 'Up' : 'Down'}</td>
+    <td>${t.closeReason === 'target' ? 'Hit target' : t.closeReason === 'stop' ? 'Hit stop' : 'Closed by hand'}</td>
+    <td class="${t.r > 0 ? 'win' : 'lose'}">${t.r > 0 ? '+' : ''}${t.r}R (${t.pnlUsd > 0 ? '+' : ''}$${t.pnlUsd.toFixed(2)})</td></tr>`).join('');
+  return `
+  <h1>My paper trades</h1>
+  <p class="lede">Play money only. Every trade risks $1 of your $100 pot. Targets and stops are checked automatically against live CoinGecko prices.</p>
+  <div class="stats">
+    <div class="stat"><span>Play pot</span><strong>$${r.pot.toFixed(2)}</strong></div>
+    <div class="stat"><span>Closed trades</span><strong>${r.trades}</strong></div>
+    <div class="stat"><span>Wins / losses</span><strong>${r.wins} / ${r.losses}</strong></div>
+    <div class="stat"><span>Win rate</span><strong>${r.winRate == null ? '—' : r.winRate.toFixed(0) + '%'}</strong></div>
+    <div class="stat"><span>Total</span><strong class="${r.totalR >= 0 ? 'win' : 'lose'}">${r.totalR > 0 ? '+' : ''}${r.totalR}R</strong></div>
+  </div>
+  <h2>Open (${state.paper.open.length})</h2>
+  ${state.paper.open.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Bet</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th></th></tr></thead><tbody>${openRows}</tbody></table>` : '<p class="muted">Nothing open. Pick a coin on the home page and paper-trade it.</p>'}
+  <h2>Closed (${state.paper.closed.length})</h2>
+  ${state.paper.closed.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Bet</th><th>How it ended</th><th>Result</th></tr></thead><tbody>${closedRows}</tbody></table>` : '<p class="muted">No closed trades yet.</p>'}
+  <p><button class="btn btn-ghost" id="reset-pot">Reset pot to $100 (clears history)</button></p>`;
+}
+
+function renderHow() {
+  return `
+  <h1>How it works — in 3 steps</h1>
+  <ol class="steps">
+    <li><strong>We watch for quiet coins.</strong> Every hour we check the 250 biggest coins plus what's trending, using CoinGecko prices. When a coin's price range shrinks to one of the tightest in the last month, we call it <em>Coiling</em>. Quiet spells like this are usually followed by a big move.</li>
+    <li><strong>You get a plain plan.</strong> Each card tells you the entry price, the price where you get out if you're wrong, and the price where you take profit if you're right. On a $100 play pot you risk $1 per trade: wrong costs about $1, right makes about $2.</li>
+    <li><strong>You paper-trade — never with real money.</strong> Tap "Paper trade this" and we track it against live prices. If it hits your target or your stop, it closes itself and goes on your public track record. Connect Phantom (optional) to tie your watchlist and trades to your wallet; without it, they're saved on this device only.</li>
+  </ol>
+  <h2>What is a "squeeze", in one sentence?</h2>
+  <p>Imagine a spring being pressed down: the price moves less and less for days, the spring gets tighter, and then it jumps — the jump is the breakout we trade.</p>
+  <h2>What TailSqueeze does NOT do</h2>
+  <ul>
+    <li>No real trading, no real money, no leverage. The backtest that inspired this used 1x only.</li>
+    <li>No promises. The backtest edge is thin (+0.13R per trade) and it mostly earned in a selloff — see the Proof page.</li>
+    <li>No financial advice. This is a hackathon demo and a learning tool.</li>
+  </ul>`;
+}
+
+function renderProof() {
+  return `
+  <h1>Proof — the backtest, honestly</h1>
+  <p class="lede">TailSqueeze is built on one backtested idea: the Bollinger squeeze breakout.
+  Here are the real numbers from the strategy lab (1-hour Binance candles, 27 May – 23 Nov 2026,
+  6 coins, 1% risk per trade, 0.05% fee per leg). Nothing is rounded up.</p>
+  <h2>The headline (1x, no leverage)</h2>
+  <table class="tbl"><thead><tr><th>Strategy</th><th>Trades</th><th>Win rate</th><th>Total</th><th>Per trade</th><th>Profit factor</th><th>Max fall</th></tr></thead><tbody>
+    <tr><td><strong>Bollinger squeeze breakout (20, 2.0)</strong></td><td>452</td><td>40.5%</td><td><strong>+57.0R</strong></td><td>+0.13R</td><td>1.20</td><td>12.5%</td></tr>
+    <tr><td>Donchian breakout (20)</td><td>779</td><td>35.7%</td><td>−0.6R</td><td>0.00R</td><td>0.99</td><td>25.1%</td></tr>
+    <tr><td>EMA trend (20/50)</td><td>1,341</td><td>34.9%</td><td>−21.3R</td><td>−0.02R</td><td>0.97</td><td>37.1%</td></tr>
+    <tr><td>RSI mean reversion (14)</td><td>1,462</td><td>50.9%</td><td>−108.4R</td><td>−0.07R</td><td>0.84</td><td>29.9%</td></tr>
+    <tr><td>MACD momentum (12, 26, 9)</td><td>1,098</td><td>29.5%</td><td>−136.6R</td><td>−0.12R</td><td>0.76</td><td>36.0%</td></tr>
+  </tbody></table>
+  <p>Only the squeeze won. The other five lost or broke even — including RSI, which won half its trades and still lost 108R, because its wins were small and its losses took the full stop.</p>
+  <h2>Per coin (squeeze only, 1x)</h2>
+  <table class="tbl"><thead><tr><th>Coin</th><th>Trades</th><th>Win rate</th><th>Total</th><th>Per trade</th></tr></thead><tbody>
+    <tr><td>BTC</td><td>80</td><td>43.8%</td><td>+12.5R</td><td>+0.16R</td></tr>
+    <tr><td>LINK</td><td>84</td><td>40.5%</td><td>+11.5R</td><td>+0.14R</td></tr>
+    <tr><td>ETH</td><td>88</td><td>38.6%</td><td>+9.1R</td><td>+0.10R</td></tr>
+    <tr><td>SUI</td><td>86</td><td>38.4%</td><td>+8.2R</td><td>+0.10R</td></tr>
+    <tr><td>SOL</td><td>85</td><td>40.0%</td><td>+8.0R</td><td>+0.09R</td></tr>
+    <tr><td>HYPE</td><td>29</td><td>44.8%</td><td>+7.8R</td><td>+0.27R</td></tr>
+  </tbody></table>
+  <p>Positive on all six coins — but HYPE had only 29 trades on 60 days of data, so its +0.27R is the least reliable number here.</p>
+  <h2>The caveats (read these before trusting it)</h2>
+  <ul>
+    <li><strong>Thin edge:</strong> +0.13R per trade. Fees or slippage could eat much of it. The backtest modelled 0.05% fees but no slippage and no funding rates.</li>
+    <li><strong>Selloff-regime edge:</strong> walk-forward out-of-sample was +33.2R over 293 trades (+0.11R, profit factor 1.19) — but <em>all</em> of it came from the selloff fold (+37.5R). In the rally fold it lost −9.0R; in the grind it made +4.6R. Expect it to earn in volatile/down markets and bleed slowly in calm/up markets.</li>
+    <li><strong>Narrow pocket:</strong> the edge lives at Bollinger 20 and a 1.5x ATR stop. Changing the period to 15 or 25, or the stop to 2.0x ATR, flips the backtest negative. The tuned parameter sets failed out of sample (−7.7R, −0.3R) — so this app uses the plain baseline, never the "best" tuned set.</li>
+    <li><strong>One window:</strong> a single 180-day window, dominated by the Oct–Nov 2026 selloff. A second, calmer window would be needed to confirm the regime read.</li>
+    <li><strong>Different timeframe live:</strong> the backtest used 1-hour candles; this app scans 4-hour CoinGecko candles (free /ohlc gives 180 of them over 30 days). Same formula, different clock — the live numbers are not the backtest numbers.</li>
+    <li><strong>Leverage multiplies the pain too:</strong> at 3x the same strategy made +171R but with a 33.5% max fall; at 5x, +285R with a 50.1% fall. This app stays at 1x.</li>
+  </ul>
+  <p class="muted">Sources in the repo: strategy_lab/results.md and walkforward.md (backtest code: backtest.py, walkforward.py). The live app's own paper-trade record is on the My paper trades page — that is the forward test.</p>`;
+}
+
+function walletHtml() {
+  if (!state.wallet) {
+    return `<button class="btn btn-ghost" id="connect-btn">Connect Phantom</button>
+      <button class="btn btn-ghost" id="demo-btn">Try demo mode</button>`;
+  }
+  const label = state.wallet.source === 'demo'
+    ? 'Demo wallet ' + truncAddr(state.wallet.address)
+    : 'Phantom ' + truncAddr(state.wallet.address);
+  return `<span class="wallet-chip">${esc(label)}</span>
+    <button class="btn btn-ghost" id="disconnect-btn">Disconnect</button>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* chart (plain canvas, no library)                                    */
+/* ------------------------------------------------------------------ */
+function drawChart() {
+  const canvas = $('#chart');
+  if (!canvas) return;
+  const m = location.hash.match(/^#\/coin\/(.+)$/);
+  if (!m) return;
+  const c = state.coins.get(decodeURIComponent(m[1]));
+  if (!c || !c.analysis) return;
+  const bands = c.analysis.bands;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height, pad = 36;
+  ctx.clearRect(0, 0, W, H);
+  let lo = Infinity, hi = -Infinity;
+  for (const b of bands) { lo = Math.min(lo, b.lower); hi = Math.max(hi, b.upper); }
+  const x = (i) => pad + (i * (W - 2 * pad)) / Math.max(1, bands.length - 1);
+  const y = (v) => H - pad - ((v - lo) / (hi - lo)) * (H - 2 * pad);
+  ctx.strokeStyle = '#A8A29E'; ctx.lineWidth = 1;
+  for (const key of ['upper', 'lower']) {
+    ctx.beginPath();
+    bands.forEach((b, i) => { i ? ctx.lineTo(x(i), y(b[key])) : ctx.moveTo(x(i), y(b[key])); });
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#2DD4BF'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  bands.forEach((b, i) => { i ? ctx.lineTo(x(i), y(b.close)) : ctx.moveTo(x(i), y(b.close)); });
+  ctx.stroke();
+  ctx.fillStyle = '#A8A29E'; ctx.font = '12px system-ui';
+  ctx.fillText(E.fmtPrice(hi), 4, 14);
+  ctx.fillText(E.fmtPrice(lo), 4, H - 6);
+}
+
+/* ------------------------------------------------------------------ */
+/* modal (paper-trade confirm + settings)                              */
+/* ------------------------------------------------------------------ */
+function showTradeModal(coinId, direction) {
+  const c = state.coins.get(coinId);
+  if (!c) return;
+  const a = c.analysis;
+  const side = direction === 'down' ? a.plan.short : a.plan.long;
+  const word = direction === 'down' ? 'down' : 'up';
+  $('#modal-title').textContent = `Paper trade ${c.meta.name} ${word}`;
+  $('#modal-body').innerHTML = `
+    <p>You are betting <strong>${word}</strong> with play money. This is not a real trade.</p>
+    <dl>
+      <dt>Entry price</dt><dd>${E.fmtPrice(side.entry)}</dd>
+      <dt>If wrong, you get out at</dt><dd>${E.fmtPrice(side.stop)} — you lose about <strong>$1.00</strong></dd>
+      <dt>If right, you take profit at</dt><dd>${E.fmtPrice(side.target)} — you make about <strong>$2.00</strong></dd>
+      <dt>Size</dt><dd>${side.sizeCoins.toFixed(6)} ${esc(c.meta.symbol)} (about ${E.fmtUsd(side.positionUsd)} of coin)</dd>
+    </dl>
+    <p class="muted">Your play pot: $${state.paper.pot.toFixed(2)}. The trade closes itself when the live price hits your stop or target.</p>`;
+  $('#modal-confirm').onclick = () => {
+    const res = openPaperTrade(coinId, direction);
+    closeModal();
+    if (!res.ok) alert(res.error);
+    else location.hash = '#/trades';
+  };
+  $('#modal').classList.add('open');
+}
+
+function showSettings() {
+  $('#modal-title').textContent = 'Settings';
+  $('#modal-body').innerHTML = `
+    <p>CoinGecko works without a key (free tier, ~10–30 calls/min). If you have a free
+    CoinGecko <em>Analyst</em> key from the hackathon, paste it here for faster scans.
+    It is stored in <strong>this browser only</strong> and sent only to CoinGecko.
+    Analyst/Pro keys are sent to pro-api.coingecko.com; demo keys to api.coingecko.com.</p>
+    <label>CoinGecko API key <input id="apikey" type="password" value="${esc(state.settings.apiKey)}" placeholder="CG-... (optional)" autocomplete="off"></label>
+    <label>Key type
+      <select id="keykind">
+        <option value="demo" ${state.settings.keyKind === 'demo' ? 'selected' : ''}>Demo / free key</option>
+        <option value="pro" ${state.settings.keyKind === 'pro' ? 'selected' : ''}>Pro key</option>
+      </select></label>
+    <p><button class="btn btn-ghost" id="clear-cache">Clear cached CoinGecko data</button></p>`;
+  $('#modal-confirm').textContent = 'Save';
+  $('#modal-confirm').onclick = () => {
+    state.settings.apiKey = ($('#apikey') || {}).value || '';
+    state.settings.keyKind = ($('#keykind') || {}).value || 'demo';
+    storeSet('ts_settings', state.settings);
+    closeModal();
+    $('#modal-confirm').textContent = 'Confirm paper trade';
+    render();
+  };
+  $('#modal').classList.add('open');
+}
+
+function closeModal() { $('#modal').classList.remove('open'); }
+
+/* ------------------------------------------------------------------ */
+/* router + events                                                     */
+/* ------------------------------------------------------------------ */
+function render() {
+  const app = $('#app');
+  const hash = location.hash || '#/';
+  $('#wallet-area').innerHTML = walletHtml();
+  if (hash.startsWith('#/coin/')) {
+    app.innerHTML = renderCoin(decodeURIComponent(hash.slice(7)));
+    drawChart();
+    const id = decodeURIComponent(hash.slice(7));
+    // loadJupiterFor() marks the entry synchronously, so a re-render
+    // never re-triggers the load (avoids a render -> load -> render loop).
+    if (!state.jupiter[id]) loadJupiterFor(id).then(() => { if (location.hash === '#/coin/' + encodeURIComponent(id)) render(); });
+  } else if (hash === '#/stocks') {
+    state.lastTab = 'stocks';
+    app.innerHTML = renderHome('stocks');
+    if (!state.stocksScan.started) runStockScan();
+  } else if (hash === '#/fresh') {
+    state.lastTab = 'fresh';
+    app.innerHTML = renderFresh();
+    ensureFreshLive();
+  } else if (hash === '#/trades') app.innerHTML = renderTrades();
+  else if (hash === '#/how') app.innerHTML = renderHow();
+  else if (hash === '#/proof') app.innerHTML = renderProof();
+  else { state.lastTab = 'squeezes'; app.innerHTML = renderHome('squeezes'); }
+  const search = $('#search');
+  if (search) {
+    search.addEventListener('input', (e) => { state.query = e.target.value; render(); const s = $('#search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); });
+  }
+}
+
+document.addEventListener('click', async (e) => {
+  const t = e.target.closest('[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#settings-btn,#modal-close');
+  if (!t) return;
+  if (t.dataset.filter) { state.filter = t.dataset.filter; render(); }
+  else if (t.dataset.recheckPool) {
+    const pool = state.fresh.pools.find((p) => p.mint === t.dataset.recheckPool);
+    if (pool) recheckFreshPool(pool);
+  } else if (t.dataset.recheckCoin) {
+    const coin = state.fresh.coins.find((c) => c.id === t.dataset.recheckCoin);
+    if (coin) recheckFreshCoin(coin);
+  }
+  else if (t.dataset.trade) showTradeModal(t.dataset.trade, t.dataset.dir || 'up');
+  else if (t.dataset.watch) {
+    const id = t.dataset.watch;
+    if (state.watchlist.has(id)) state.watchlist.delete(id); else state.watchlist.add(id);
+    savePaper(); render();
+  } else if (t.dataset.closeTrade) {
+    const trade = state.paper.open.find((x) => x.id === t.dataset.closeTrade);
+    if (trade) {
+      const c = state.coins.get(trade.coinId);
+      const price = c && c.meta.current_price != null ? c.meta.current_price : trade.entry;
+      closePaperTrade(trade, price, 'manual');
+      render();
+    }
+  } else if (t.id === 'scan-btn') runLiveScan();
+  else if (t.id === 'scan-stocks-btn') runStockScan();
+  else if (t.id === 'connect-btn') {
+    t.textContent = 'Connecting…';
+    const res = await connectWallet();
+    if (!res.ok) alert(res.error + '\n\nTip: use "Try demo mode" to explore paper trading without a wallet.');
+    render();
+  } else if (t.id === 'demo-btn') { connectDemo(); render(); }
+  else if (t.id === 'disconnect-btn') disconnectWallet();
+  else if (t.id === 'reset-pot') { if (confirm('Reset your play pot to $100 and clear all paper-trade history?')) resetPaperPot(); }
+  else if (t.id === 'settings-btn') showSettings();
+  else if (t.id === 'modal-close') closeModal();
+});
+document.addEventListener('click', (e) => {
+  if (e.target.id === 'clear-cache') {
+    Object.keys(localStorage).filter((k) => k.startsWith('ts_ohlc_') || k.startsWith('ts_cache_') || k.startsWith('ts_detail_')).forEach((k) => localStorage.removeItem(k));
+    alert('Cached CoinGecko data cleared. Next scan fetches fresh data.');
+  }
+});
+window.addEventListener('hashchange', render);
+
+async function init() {
+  if (window.TAILSQUEEZE_API_KEY) {
+    state.settings.apiKey = window.TAILSQUEEZE_API_KEY;
+    state.settings.keyKind = 'demo';
+  }
+  render();
+  await loadSampleSnapshot(); // instant, real CoinGecko data from Dec 2
+  render();
+  // Build order: squeezes first, then stocks in the background.
+  // Fresh is snapshot-first; its live flag re-checks run on tab open.
+  await runLiveScan();
+  runStockScan();
+  setInterval(refreshPrices, CFG.scan.priceRefreshMs);
+}
+document.addEventListener('DOMContentLoaded', init);

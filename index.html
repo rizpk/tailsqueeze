@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TailSqueeze — quiet coins, before they move</title>
+<meta name="description" content="TailSqueeze watches the 250 biggest coins plus trending long-tail coins for Bollinger squeezes, and explains each setup in plain English. Paper trading only. Built for the CoinGecko x Superteam Long Tail hackathon (Trading track).">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">TailSqueeze<small>Long Tail hackathon · Trading track · CoinGecko data · Solana</small></div>
+  <nav class="main" aria-label="Main">
+    <a href="#/">Squeezes</a>
+    <a href="#/stocks">Stocks</a>
+    <a href="#/fresh">Fresh</a>
+    <a href="#/trades">My paper trades</a>
+    <a href="#/how">How it works</a>
+    <a href="#/proof">Proof</a>
+    <a href="#" id="settings-btn">Settings</a>
+  </nav>
+  <div id="wallet-area"></div>
+</header>
+
+<main id="app" aria-live="polite">
+  <p class="muted">Loading TailSqueeze…</p>
+</main>
+
+<footer>
+  <p>Prices and market data: CoinGecko API. Swap previews: Jupiter (read-only, no transaction is ever sent).
+  Paper trading only — no real money, no leverage, no financial advice. The backtest behind this app is
+  shown honestly on the <a href="#/proof">Proof</a> page, caveats included.</p>
+  <p>Built for the Long Tail hackathon (CoinGecko API × Superteam, Solana), 1–15 Dec 2026.</p>
+</footer>
+
+<div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal-box">
+    <h2 id="modal-title">Confirm</h2>
+    <div id="modal-body"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="modal-close">Cancel</button>
+      <button class="btn btn-primary" id="modal-confirm">Confirm paper trade</button>
+    </div>
+  </div>
+</div>
+
+<script src="config.js"></script>
+<script src="squeeze.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
