@@ -25,20 +25,30 @@ async def main():
         await page.goto(BASE, wait_until="networkidle", timeout=30000)
         await page.wait_for_selector(".card", timeout=15000)
         print("HOME cards:", await page.locator(".card").count())
-        await page.locator("[data-trade]").first.click()
-        await page.wait_for_selector("#modal.open", timeout=5000)
-        print("modal title:", await page.locator("#modal-title").inner_text())
-        await page.locator("#modal-confirm").click()
-        await page.wait_for_timeout(800)
-        print("after trade hash:", await page.evaluate("location.hash"),
-              "| open rows:", await page.locator("table.tbl tbody tr").count())
+        # The Dec 2 snapshot has 0 Ready coins under the confirmed-
+        # breakout rule (Dec 3 review) — no trade button exists, and
+        # that is the rule working, not a bug. Skip the trade click
+        # when there is nothing tradeable; review-smoke.py covers the
+        # trade flow with an injected Ready coin.
+        trade_buttons = await page.locator("[data-trade]").count()
+        print("trade buttons (Ready cards):", trade_buttons)
+        if trade_buttons:
+            await page.locator("[data-trade]").first.click()
+            await page.wait_for_selector("#modal.open", timeout=5000)
+            print("modal title:", await page.locator("#modal-title").inner_text())
+            await page.locator("#modal-confirm").click()
+            await page.wait_for_timeout(800)
+            print("after trade hash:", await page.evaluate("location.hash"),
+                  "| open rows:", await page.locator("table.tbl tbody tr").count())
+        else:
+            print("no Ready coins — trade click skipped (expected on this snapshot)")
         await page.goto(BASE + "#/proof", wait_until="domcontentloaded")
         await page.wait_for_timeout(500)
         txt = await page.locator("#app").inner_text()
         print("proof +57.0R:", "+57.0R" in txt, "| selloff caveat:", "selloff" in txt.lower())
         await page.goto(BASE + "#/how", wait_until="domcontentloaded")
         await page.wait_for_timeout(300)
-        print("how has 3 steps:", "3 steps" in (await page.locator("#app").inner_text()))
+        print("how has 5 steps:", "5 steps" in (await page.locator("#app").inner_text()))
         await page.goto(BASE + "#/coin/bitcoin", wait_until="domcontentloaded")
         await page.wait_for_selector("#chart", timeout=5000)
         await page.wait_for_timeout(8000)

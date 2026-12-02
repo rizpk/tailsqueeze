@@ -1,12 +1,16 @@
 """TailSqueeze AI Mode headless check (Playwright + local Chromium).
 Usage:  python3 -m http.server 8137  (from the project root, in another shell)
         python3 tests/ai-smoke.py
-Checks: AI box on home, toggle on, Run-all confirm modal lists 5 picks,
-placing them creates 5 open AI paper trades, Arena page shows the enabled
-strategy x interval entries with $1,000 pots and honest backtest baselines,
-Strategies page lists all 6 strategies x 5 intervals with toggles,
-How + Proof mention AI Mode. No network secrets; the live scan will fail
-on this VM (proxy) — the snapshot is what is exercised, which is the point.
+Checks: AI box on home, toggle on, and — because the Dec 2 snapshot has
+0 confirmed breakouts by design (Dec 3 review rules: Coiling is a watch,
+not a trade) — the "Run all best trades" button is DISABLED and the box
+says so, instead of placing blind BUYs. The modal path (5 picks, confirm
+summary, correlation guard) is exercised in review-smoke.py with injected
+Ready coins. Arena page shows the enabled strategy x interval entries
+with $1,000 pots and honest backtest baselines, Strategies page lists all
+6 strategies x 5 intervals with toggles, How + Proof mention AI Mode.
+No network secrets; the live scan will fail on this VM (proxy) — the
+snapshot is what is exercised, which is the point.
 """
 import asyncio, json, os
 from playwright.async_api import async_playwright
@@ -34,20 +38,14 @@ async def main():
         await page.locator("#ai-toggle-btn").click()
         await page.wait_for_timeout(400)
         print("toggle now says off (mode is on):", "Turn AI Mode off" in (await page.locator("#ai-toggle-btn").inner_text()))
-        # Run all best trades -> confirm modal lists 5 picks.
-        await page.locator("#ai-run-btn").click()
-        await page.wait_for_selector("#modal.open", timeout=5000)
-        modal = await page.locator("#modal-body").inner_text()
-        print("modal lists 5 picks:", modal.count("lose about $1") == 5, "| modal title:", await page.locator("#modal-title").inner_text())
-        await page.locator("#modal-confirm").click()
-        await page.wait_for_timeout(600)
-        summary = await page.locator(".ai-summary").inner_text()
-        print("last-run summary:", summary)
-        # Trades page: 5 open AI trades.
-        await page.goto(BASE + "#/trades", wait_until="domcontentloaded")
-        await page.wait_for_timeout(500)
-        trades = await page.locator("#app").inner_text()
-        print("open trades shown:", "Open (5)" in trades, "| AI badges:", trades.count("AI") >= 5)
+        # Dec 3: the snapshot has 0 confirmed breakouts, so AI Mode has
+        # nothing to pick — the run button must be DISABLED and the box
+        # must say so, instead of placing blind BUYs (the old 1W/6L bug).
+        ai_text = await page.locator(".ai-box").inner_text()
+        print("run button disabled with 0 Ready:", await page.locator("#ai-run-btn").is_disabled())
+        print("box says no confirmed breakouts:", "No confirmed breakouts right now" in ai_text)
+        print("no modal opens from a disabled run button:",
+              await page.locator("#modal.open").count() == 0)
         # Arena page: enabled strategy x interval entries, $1,000 pots,
         # honest backtest baselines, no leader yet.
         await page.goto(BASE + "#/arena", wait_until="domcontentloaded")
@@ -60,14 +58,16 @@ async def main():
         print("arena has 1H rows:", arena.count("1H") >= 6, "| has a 4H row:", "4H" in arena)
         print("no clear leader yet:", "No clear leader yet" in arena)
         print("arena says never a real trade:", "never places" in arena.lower() or "never" in arena.lower())
-        # Strategies page: menu lists all 6 strategies x 5 intervals.
+        # Strategies page: menu lists all 6 lab strategies x 6 intervals (36)
+        # plus the 4 spec strategies on 9 rows = 45 toggles.
         await page.goto(BASE + "#/strategies", wait_until="domcontentloaded")
         await page.wait_for_timeout(500)
         strat = await page.locator("#app").inner_text()
         print("strategies page lists 6 groups:", sum(1 for n in ["Bollinger squeeze", "Donchian breakout", "EMA trend", "RSI mean reversion", "MACD momentum", "Range bounce"] if n in strat) == 6)
         print("strategies page has 1m/5m/15m rows:", all(x in strat for x in ["1m", "5m", "15m"]))
+        print("strategies page has spec section:", "Short-timeframe spec" in strat and "BB + RSI mean reversion" in strat)
         toggles = await page.locator("[data-menu-toggle]").count()
-        print("menu toggles present (6x5=30):", toggles == 30, f"({toggles})")
+        print("menu toggles present (36 lab + 9 spec = 45):", toggles == 45, f"({toggles})")
         # Toggling one off then on persists.
         await page.locator('[data-menu-toggle="rsi-reversion@1H"]').click()
         await page.wait_for_timeout(300)

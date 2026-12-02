@@ -58,6 +58,7 @@ check('funnel blocked equals Cooling count',
 const cfgText = fs.readFileSync(path.join(__dirname, '..', 'config.js'), 'utf8');
 const appText = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
 const htmlText = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+const cssText = fs.readFileSync(path.join(__dirname, '..', 'styles.css'), 'utf8');
 for (const [label, needle] of [
   ['trap win rate 70.5%', '70.5'], ['trap total −16.9R', '-16.9'],
   ['trap PF 0.91', '0.91'], ['near-miss BB fade +11.0R', '11.0'],
@@ -94,7 +95,9 @@ for (const [label, needle] of [
   ['whale feed pauses on failure, never fakes', 'whalePaused'],
   ['candlestick chart with BUY/SELL markers', 'drawDashboardChart'],
   ['theme toggle exists', 'theme-btn'],
-  ['light is the default theme', htmlText.includes("|| 'light'")],
+  ['obsidian is the default theme (Dec 3 redesign)', htmlText.includes("|| 'obsidian'")],
+  ['light terminal kept as the toggle alternative', appText.includes("'light'") && cssText.includes('data-theme="light"')],
+  ['whale tape reads CoinGecko + GeckoTerminal + public exchange tape', appText.includes('CoinGecko + GeckoTerminal + public exchange tape')],
   ['paper feed has BUY/SELL/SKIP/STOP rows', 'paperFeedRows'],
   ['every trade row is source-labelled', 'feed-src'],
 ]) {

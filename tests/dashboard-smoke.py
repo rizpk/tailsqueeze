@@ -1,8 +1,9 @@
 """TailSqueeze v3 dashboard headless check (Playwright + local Chromium).
 Usage:  python3 -m http.server 8137  (from the project root, in another shell)
         python3 tests/dashboard-smoke.py
-Checks: light theme is the default; hero balance + funnel render; the
-9-agent constellation renders with live micro-stats; ticker strip shows
+Checks: obsidian theme is the default (light is the toggle alternative);
+hero balance + funnel render; the 9-checks strip renders with live
+micro-stats and status pills, and tapping a check opens its drawer; ticker strip shows
 CoinGecko prices; featured candlestick chart canvas exists; whale tape
 section is present and either shows real large trades or the honest
 "no large trades yet" / "paused" state (never a fake row); Proof page
@@ -43,24 +44,36 @@ async def main():
         await page.wait_for_selector(".card", timeout=15000)
         await page.wait_for_selector(".dash-hero", timeout=5000)
 
-        check("light theme is default", await page.evaluate(
-            "() => document.documentElement.dataset.theme") == "light")
+        check("obsidian theme is default (Dec 3 redesign)", await page.evaluate(
+            "() => document.documentElement.dataset.theme") == "obsidian")
         hero = await page.locator(".dash-hero").inner_text()
         check("hero shows paper balance $100.00", "$100.00" in hero)
         check("hero shows multiplier 1.00x", "1.00×" in hero)
-        check("funnel shows Scanned 29", "Scanned 29" in hero)
-        check("funnel shows Picked 6", "Picked 6" in hero)
-        check("funnel shows Blocked 17", "Blocked 17" in hero)
+        check("funnel shows Scanned 26", "Scanned 26" in hero)
+        check("funnel shows Picked 0 (no confirmed breakouts on the snapshot)", "Picked 0" in hero)
+        check("funnel shows Blocked 16", "Blocked 16" in hero)
+        check("header pot pill shows $100.00 · +0.0R · 0W/0L · Paper Only",
+              "100.00" in await page.locator("#pot-pill").inner_text()
+              and "PAPER ONLY" in await page.locator("#pot-pill").inner_text())
+        check("regime banner present", await page.locator(".regime-banner").count() == 1)
         check("session clock present", await page.locator("#dash-clock").count() == 1)
 
-        check("constellation has 9 agent pills",
-              await page.locator(".agent-pill").count() == 9)
-        const = await page.locator(".constellation").inner_text()
+        check("9-checks strip has 9 agent pills",
+              await page.locator(".checks-strip .agent-pill").count() == 9)
+        const = await page.locator(".checks").inner_text()
         for name in ["Squeeze Scout", "Volume Spike", "Whale Exit", "Holder Flow",
                      "Liquidity Gate", "Fresh Scout", "Smart Money", "Sizer", "Executor"]:
-            check(f"agent pill present: {name}", name in const)
+            check(f"check present: {name}", name in const)
+        check("no orb diagram as the centerpiece", await page.locator(".orb").count() == 0)
+        check("every check carries a status pill", await page.locator(".status-pill").count() >= 9)
         check("no 34-agent claim", "34" not in const)
-        check("orb shows TailSqueeze balance", "TailSqueeze" in const)
+        # Clicking a check opens its detail drawer with feed status.
+        await page.locator('.agent-pill[data-agent="liquidity-gate"]').click()
+        await page.wait_for_selector("#checks-drawer", timeout=5000)
+        drawer = await page.locator("#checks-drawer").inner_text()
+        check("drawer shows the check name", "Liquidity Gate" in drawer)
+        check("drawer names its feed", "GeckoTerminal" in drawer)
+        check("drawer shows a status pill", await page.locator("#checks-drawer .status-pill").count() == 1)
 
         check("ticker strip present with live % changes",
               await page.locator(".ticker-chip").count() >= 6)
@@ -84,20 +97,20 @@ async def main():
 
         await page.screenshot(path="/tmp/v3-dash-light.png", full_page=False)
 
-        # Theme toggle: light -> Dark Slate -> light.
+        # Theme toggle: obsidian -> light -> obsidian.
         await page.locator("#theme-btn").click()
         await page.wait_for_timeout(300)
-        check("theme toggle switches to dark",
-              await page.evaluate("() => document.documentElement.dataset.theme") == "dark")
-        dark_bg = await page.evaluate(
+        check("theme toggle switches to light",
+              await page.evaluate("() => document.documentElement.dataset.theme") == "light")
+        light_bg = await page.evaluate(
             "() => getComputedStyle(document.body).backgroundColor")
-        print("dark body bg:", dark_bg)
-        check("dark theme is Dark Slate (#1C1917)", dark_bg in ("rgb(28, 25, 23)", "rgb(28,25,23)"))
+        print("light body bg:", light_bg)
+        check("light theme is the light terminal (#F7F6F3)", light_bg in ("rgb(247, 246, 243)", "rgb(247,246,243)"))
         await page.screenshot(path="/tmp/v3-dash-dark.png", full_page=False)
         await page.locator("#theme-btn").click()
         await page.wait_for_timeout(300)
-        check("theme toggle switches back to light",
-              await page.evaluate("() => document.documentElement.dataset.theme") == "light")
+        check("theme toggle switches back to obsidian",
+              await page.evaluate("() => document.documentElement.dataset.theme") == "obsidian")
 
         # Proof page: the trap, out loud.
         await page.goto(BASE + "#/proof", wait_until="domcontentloaded")

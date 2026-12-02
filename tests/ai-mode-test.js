@@ -33,17 +33,33 @@ const crashed = candlesFromCloses([
 ], 100);
 
 // --- 1. pickTopReady on the real snapshot ---
+// Review, Dec 2: Ready now means a CONFIRMED breakout (closed candle
+// outside the coil + volume + no wick spike). The Dec 2 snapshot has
+// NO confirmed breakout — every coin is still inside its coil — so
+// the picker correctly returns nothing here. That is the point of the
+// rule: Coiling is a watch, not a trade.
 const items = Object.entries(sample.ohlc).map(([id, ohlc]) => ({ id, analysis: E.analyse(ohlc) }));
 const picks = E.pickTopReady(items, 5);
-console.log('top-5 picks:', picks.map((p) => p.id + ' dir=' + p.direction + ' bwPct=' + p.bandwidthPct.toFixed(2)).join(' | '));
-check('picks at most 5', picks.length <= 5 && picks.length > 0);
-check('every pick is Ready', picks.every((p) => p.analysis.state === 'ready'));
-check('every pick has a valid long/short plan with stop and target',
-  picks.every((p) => E.planIsValid(p.plan, p.direction)));
-check('picks are tightest first (bandwidth percentile ascending)',
-  picks.every((p, i, arr) => i === 0 || arr[i - 1].bandwidthPct <= p.bandwidthPct + 1e-9));
-check('no stablecoin sneaks in (ATR/price guard)',
-  picks.every((p) => p.analysis.atr / p.analysis.price >= 0.0005));
+console.log('top-5 picks on snapshot:', picks.length === 0 ? '(none — no confirmed breakouts on Dec 2)' : picks.map((p) => p.id + ' dir=' + p.direction + ' bwPct=' + p.bandwidthPct.toFixed(2)).join(' | '));
+check('picks at most 5', picks.length <= 5);
+check('snapshot has no confirmed breakouts, so no picks (Coiling is not Ready)',
+  picks.length === 0, 'picks=' + picks.length);
+// The picker still works when a real breakout exists: 119 tight
+// candles, then a closed candle above the upper band on 1.5x volume.
+function breakoutCandles() {
+  const out = [];
+  let t = 1793000000000;
+  for (let i = 0; i < 119; i++) {
+    const c = i % 2 === 0 ? 100.3 : 99.7;
+    out.push([t, 100, 100.3, 99.7, c, 1000]);
+    t += 4 * 3600 * 1000;
+  }
+  out.push([t, 101.0, 101.6, 101.0, 101.5, 1500]);
+  return out;
+}
+const breakoutItems = [{ id: 'breakout-coin', analysis: E.analyse(breakoutCandles()) }];
+const breakoutPicks = E.pickTopReady(breakoutItems, 5);
+check('a confirmed breakout IS picked', breakoutPicks.length === 1 && breakoutPicks[0].direction === 'up');
 
 // --- 2. pickTopReady NEVER picks Cooling off / too-stable / plan-less ---
 const fakeCooling = { id: 'cool', analysis: { ok: true, state: 'cooling', direction: 'up', atr: 1, price: 100, bandwidthPct: 0.9, squeezeStrength: 0.1, plan: { long: { entry: 101, stop: 99, target: 105, sizeCoins: 1, positionUsd: 101, loseUsd: 1, winUsd: 2 } } } };
