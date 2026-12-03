@@ -2,10 +2,10 @@
 """TailSqueeze live-audit test (no browser, no DOM).
 Fetches the PUBLIC live files from https://rizpk.github.io/tailsqueeze/
 and checks for the v5 markers. Run any time; it is EXPECTED to FAIL
-against the live site until Riz git-pushes v5 (the live site is still
+against the live site until Riz pushes v7 (the live site is still
 the v2 tree after the Dec 3 rebase took the wrong side — see STATUS.md).
 Usage: python3 tests/live-audit.py
-Exit 0 = live matches the local v5 tree. Exit 1 = live is behind.
+Exit 0 = live matches the local v7 tree. Exit 1 = live is behind.
 """
 import os
 import sys
@@ -23,7 +23,7 @@ MARKERS = [
     ("5-item nav + More drawer", "index.html", 'id="more-btn"', True),
     ("single shared counters", "app.js", "dashboardCounters()", True),
     ("lastSignal anti-churn fix", "app.js", "lastSignal", True),
-    ("menu defaults are passes-only", "app.js", "d[e.key] = !!passes;", True),
+    ("menu defaults are passes-only", "app.js", "d[e.key] = passesFeeTest(bt);", True),
     ("no blanket 1H-ON rule", "app.js", "e.interval === '1H' ||", False),
     ("no old duplicate card paragraph", "app.js",
      "Its quiet spell just ended and it is starting to move. The direction is not settled yet.", False),
@@ -36,9 +36,28 @@ MARKERS = [
     ("Strategies Live matrix", "app.js", "Strategies Live", True),
     ("win-count recommendation", "app.js", "arenaRecommend", True),
     # v6 markers (Dec 3 live-audit fixes)
-    ("version in footer", "index.html", "TailSqueeze v6", True),
-    ("v6 header in app.js", "app.js", "v6 dashboard", True),
+    ("version in footer", "index.html", "TailSqueeze v7", True),
+    ("v7 header in app.js", "app.js", "v7 dashboard", True),
+    ("no v6 header left", "app.js", "v6 dashboard", False),
     ("no v3 header left", "app.js", "v3 dashboard", False),
+    # v7 markers (Dec 3 modal fix — "Run all best trades" dialog had no
+    # scroll and no visible buttons; every dialog shares one modal)
+    ("modal box capped at 85vh", "styles.css", "max-height: 85vh", True),
+    ("modal body scrolls on its own", "styles.css", "#modal-body { overflow-y: auto", True),
+    ("modal actions are a sticky footer", "styles.css", "position: sticky; bottom: 0", True),
+    ("modal close button in header", "index.html", 'id="modal-x"', True),
+    ("modal body is keyboard-focusable", "index.html", 'id="modal-body" tabindex="0"', True),
+    ("modal opens via openModal()", "app.js", "function openModal()", True),
+    ("modal Esc + focus trap", "app.js", "modalKeyHandler", True),
+    ("modal keyboard scrolling", "app.js", "PageDown') body.scrollTop +=", True),
+    ("page scroll locked while dialog open", "app.js", "document.body.style.overflow = 'hidden'", True),
+    ("no direct modal open left", "app.js", "$('#modal').classList.add('open')", False),
+    # v7 markers (Dec 3 Strategies toggle fix — clicking a checkbox did
+    # nothing visible: state saved, page never re-rendered)
+    ("shared fee-test gate", "app.js", "function passesFeeTest", True),
+    ("strategies toggle gated", "app.js", "function menuGate", True),
+    ("gate rejection shows a reason", "app.js", "toastNote('Not enabled", True),
+    ("toggle re-renders the page", "app.js", "state.menu[key] = t.checked", True),
     ("scan summary on finish", "app.js", "scanSummaryLine", True),
     ("freshness refresh on scan finish", "app.js", "finishScan(state.scan", True),
     ("freshness typo fixed", "app.js", "updated ${esc(age)} ago", False),

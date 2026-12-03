@@ -36,7 +36,9 @@ check('no +3.5R total anywhere in the config (the wrong number is gone)',
 
 // --- 2. Menu defaults: passes only, stored state sanitised ---------------
 check('menuDefaults is passes-only (no blanket 1H ON)',
-  appSrc.includes('d[e.key] = !!passes;') && !appSrc.includes("e.interval === '1H' ||"));
+  appSrc.includes('d[e.key] = passesFeeTest(bt);') &&
+  appSrc.includes('bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30') &&
+  !appSrc.includes("e.interval === '1H' ||"));
 check('stored menu is versioned and sanitised (failing rows forced OFF)',
   appSrc.includes("ts_strat_menu_v2") && appSrc.includes('!!saved[k] && !!d[k]'));
 

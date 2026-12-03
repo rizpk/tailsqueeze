@@ -2,7 +2,7 @@
 smoke-live-stubbed.py — the VM's Chromium cannot tunnel the egress
 proxy, so CoinGecko/Jupiter are answered from the real Dec 2 snapshot).
 Checks the Dec 3 live-audit fixes in a real browser render:
-  1. footer shows TailSqueeze v6
+  1. footer shows the current version (v7)
   2. a finished scan shows a visible scan summary; a manual re-scan
      with identical results says "same as the last scan, no new picks"
   3. Strategies: Range bounce 15m says "breaks even (PF 1.00…)", not
@@ -84,7 +84,7 @@ async def main():
         await page.wait_for_selector(".scan-summary", timeout=120000)
         body = await page.locator("body").inner_text()
 
-        check("footer shows TailSqueeze v6", "TailSqueeze v6" in body)
+        check("footer shows the current version (v7)", "TailSqueeze v7" in body)
         summary = await page.locator(".scan-summary").inner_text()
         check("scan summary visible after auto-scan",
               summary.startswith("Scan finished"), summary)
