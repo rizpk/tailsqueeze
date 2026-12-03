@@ -97,12 +97,29 @@ window.TailSqueezeConfig = {
     // Poll, filter by USD volume, label the source. Never fabricate a row.
     tradesPath: (poolAddress) => `/networks/solana/pools/${poolAddress}/trades`,
   },
-  // Solana RPC endpoints (v8.1, Dec 3): api.mainnet-beta 403s some
-  // browsers/regions behind Cloudflare bot protection, so the app tries
-  // each public endpoint in order and uses the first that answers.
-  // No key on any of them. solanaRpc stays as the first endpoint.
+  // v8.3 — Helius (optional, user's own free key, pasted in Settings).
+  // The key is NEVER in this file: it lives in the browser's
+  // localStorage only (ts_settings.heliusKey) and is sent only to
+  // Helius as the RPC query parameter (?api-key=...). When a key is
+  // saved, Helius is tried FIRST (see solanaRpcEndpoints in app.js),
+  // then the relay, then the direct endpoints. Free tier: 1M
+  // credits/month, no card — dashboard.helius.dev.
+  heliusRpcBase: 'https://mainnet.helius-rpc.com/',
+  // Solana RPC endpoints (v8.2, Dec 3): the phpflux relay is FIRST —
+  // api.mainnet-beta 403s some browsers/regions behind Cloudflare bot
+  // protection, publicnode blocks getTokenAccountsByOwner and Ankr
+  // needs a key, so all three direct endpoints 403 in Riz's browser.
+  // The relay (solana-rpc.php on phpflux, read-only, no token — see
+  // ~/workspace/solana-relay/README.md) calls the RPC server-side
+  // where it answers 200. If the relay is not live yet (404 / non-JSON)
+  // the app falls through to the direct endpoints silently.
+  // No key on any endpoint below. solanaRpc stays as the first direct one.
+  // v8.3: when the user saves a Helius key in Settings, Helius goes
+  // FIRST, ahead of this list (app.js solanaRpcEndpoints).
+  solanaRelay: 'https://phpflux.com/solana-rpc.php',
   solanaRpc: 'https://api.mainnet-beta.solana.com',
   solanaRpcEndpoints: [
+    'https://phpflux.com/solana-rpc.php',
     'https://api.mainnet-beta.solana.com',
     'https://solana-rpc.publicnode.com',
     'https://rpc.ankr.com/solana',

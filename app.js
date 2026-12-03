@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8.1'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.3'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -33,7 +33,7 @@ function storeSet(key, value) {
 /* state                                                               */
 /* ------------------------------------------------------------------ */
 const state = {
-  settings: Object.assign({ apiKey: '', keyKind: 'demo' }, storeGet('ts_settings', {})),
+  settings: Object.assign({ apiKey: '', keyKind: 'demo', heliusKey: '' }, storeGet('ts_settings', {})),
   wallet: null,            // { address, source: 'adapter'|'phantom'|'demo' }
   markets: [],             // /coins/markets rows (top 250 by volume)
   marketsAt: 0,
@@ -57,7 +57,7 @@ const state = {
   menu: {},               // arena entry key -> on/off (Strategies menu)
   jupiter: {},             // coinId -> { mint, quote, at, error }
   coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
-  // v8.1 dashboard — live, labelled feeds. Whale tape rows are REAL trades
+  // v8.3 dashboard — live, labelled feeds. Whale tape rows are REAL trades
   // from CoinGecko + GeckoTerminal + public exchange tape only; an empty or failed feed shows
   // "paused", never a fabricated row.
   dash: {
@@ -740,26 +740,85 @@ function validateSolanaAddress(addr) {
   return { ok: true, address: a };
 }
 
-// v8.1 — Solana RPC with multi-endpoint fallback (Dec 3: Riz got a
-// 403 from api.mainnet-beta.solana.com in his browser — it 403s some
-// regions behind Cloudflare bot protection, while the VM gets a 200).
-// Tries each public endpoint in order with a short timeout; only throws
+// v8.3 — Helius API key support (Dec 3: Riz signed up on Helius with
+// his own email, free plan). The key is the USER's own key, pasted in
+// ONLY (ts_settings.heliusKey), never in code, repo or zip, and sent
+// nowhere except as the Helius RPC query parameter (?api-key=...).
+// When a key is saved, Helius is tried FIRST in solanaRpcCall, then
+// the phpflux relay, then the 3 direct endpoints; with no key saved
+// the order is relay then direct (v8.2 behaviour, unchanged). A key
+// is only saved after validateHeliusKey proves it with a single
+// getBalance call — a dead key is never saved silently.
+function heliusRpcUrl() {
+  const k = (state.settings.heliusKey || '').trim();
+  return k ? CFG.heliusRpcBase + '?api-key=' + encodeURIComponent(k) : '';
+}
+function hasHeliusKey() { return !!(state.settings.heliusKey || '').trim(); }
+/** Prove a pasted Helius key with ONE getBalance call (system program
+ *  address — a public address, no wallet involved). Returns
+ *  { ok, error }: a 401/403 means the key is wrong, any other failure
+ *  means it was not checked. The caller saves only on ok. */
+async function validateHeliusKey(key) {
+  const k = String(key == null ? '' : key).trim();
+  if (!k) return { ok: false, error: 'Paste a Helius API key first — get one free at dashboard.helius.dev.' };
+  const url = CFG.heliusRpcBase + '?api-key=' + encodeURIComponent(k);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: ['11111111111111111111111111111111'] }),
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, error: 'Helius rejected this key (HTTP ' + res.status + ') — check it is the Mainnet key from dashboard.helius.dev and paste it again. The key was not saved.' };
+    }
+    if (!res.ok) return { ok: false, error: 'Helius answered HTTP ' + res.status + ' — the key could not be checked. Try again; the key was not saved.' };
+    const d = await res.json();
+    if (d.error) return { ok: false, error: 'Helius error: ' + (d.error.message || 'unknown error') + ' — the key was not saved.' };
+    if (!d.result || d.result.value == null) return { ok: false, error: 'Helius answered but without a balance — the key was not saved.' };
+    return { ok: true, error: '' };
+  } catch (err) {
+    clearTimeout(timer);
+    if (err && err.name === 'AbortError') return { ok: false, error: 'Helius timed out — check your connection and try again. The key was not saved.' };
+    return { ok: false, error: 'Could not reach Helius (' + (err && err.message ? err.message : 'network error') + ') — the key was not saved.' };
+  }
+}
+
+// v8.2 — Solana RPC with relay-first multi-endpoint fallback (Dec 3:
+// Riz got a 403 from api.mainnet-beta.solana.com in his browser — it
+// 403s some regions behind Cloudflare bot protection, while the VM
+// gets a 200; and the v8.1 fallbacks did not save it, because
+// publicnode blocks getTokenAccountsByOwner and Ankr needs a key).
+// Tries each endpoint in order with a short timeout; only throws
 // after ALL endpoints fail, and the error names what happened instead
-// of a bare status code. Every RPC call in the app goes through here
-// (portfolio holdings, P&L history, Fresh holder checks) so the
+// of a bare status code. First is the phpflux relay
+// (https://phpflux.com/solana-rpc.php) — a read-only, no-token relay
+// that calls the RPC server-side; then the 3 direct endpoints. If the
+// relay is not live yet (404 / non-JSON) the call falls through to the
+// direct endpoints silently. Every RPC call in the app goes through
+// here (portfolio holdings, P&L history, Fresh holder checks) so the
 // fallback is shared, not duplicated. lastRpcEndpointLabel records
 // which endpoint answered, shown in the Portfolio freshness line.
 let lastRpcEndpointLabel = '';
 function rpcEndpointLabel(url) {
   const host = (() => { try { return new URL(url).hostname; } catch (_) { return url; } })();
+  if (host.includes('helius')) return 'helius';
+  if (host.includes('phpflux')) return 'relay';
   if (host.includes('mainnet-beta')) return 'mainnet-beta';
   if (host.includes('publicnode')) return 'publicnode';
   if (host.includes('ankr')) return 'ankr';
   return host;
 }
 function solanaRpcEndpoints() {
+  // v8.3: a saved Helius key goes FIRST, then the relay, then the
+  // direct endpoints. No key saved: relay then direct (v8.2 order).
   const list = CFG.solanaRpcEndpoints && CFG.solanaRpcEndpoints.length
-    ? CFG.solanaRpcEndpoints : [CFG.solanaRpc];
+    ? [...CFG.solanaRpcEndpoints] : [CFG.solanaRpc];
+  const helius = heliusRpcUrl();
+  if (helius) list.unshift(helius);
   return list;
 }
 async function solanaRpcCall(method, params) {
@@ -780,19 +839,25 @@ async function solanaRpcCall(method, params) {
       clearTimeout(timer);
       if (!res.ok) { lastStatus = res.status; lastKind = 'HTTP ' + res.status; continue; }
       const d = await res.json();
-      if (d.error) throw new Error('Solana RPC: ' + (d.error.message || 'unknown error'));
+      // v8.3: a JSON-RPC error from one endpoint (e.g. Helius rejecting
+      // a key) is that endpoint failing — try the next one instead of
+      // throwing here, so a dead Helius key still falls through to
+      // the relay. Only after ALL endpoints fail does the call throw.
+      if (d.error) { lastKind = 'RPC error: ' + (d.error.message || 'unknown error'); continue; }
       lastRpcEndpointLabel = rpcEndpointLabel(url);
       return d.result;
     } catch (err) {
       clearTimeout(timer);
-      if (err && err.message && err.message.startsWith('Solana RPC: ')) throw err;
       lastKind = (err && err.name === 'AbortError') ? 'timed out' : 'network error';
       // fall through to the next endpoint
     }
   }
   const n = endpoints.length;
   const what = lastStatus != null ? String(lastStatus) : lastKind;
-  throw new Error(`Solana RPC blocked on all ${n} public endpoints (${what}) — try again, or use the demo wallet.`);
+  // v8.3: the error names how many endpoints were tried and which
+  // chain ran (helius first when a key is saved, else relay + direct).
+  const chain = hasHeliusKey() ? 'helius + relay + direct' : 'relay + direct';
+  throw new Error(`Solana RPC blocked on all ${n} endpoints (${chain}, ${what}) — try again, or use the demo wallet.`);
 }
 
 /** GeckoTerminal token_price, batched 30 mints per call. Returns
@@ -2055,7 +2120,7 @@ function resetArena() {
 }
 
 /* ------------------------------------------------------------------ */
-/* v8.1 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
+/* v8.3 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
 /* endpoint, so large trades come from Binance public REST (lab coins)  */
 /* and GeckoTerminal pool trades (Solana pools). Both free, no key.     */
 /* A failed poll pauses the feed — it never invents a trade.            */
@@ -2347,7 +2412,7 @@ function checksDrawerHtml(agentId) {
   </div>`;
 }
 
-/** The v8.1 dashboard: hero balance, 9-checks strip, ticker strip,
+/** The v8.3 dashboard: hero balance, 9-checks strip, ticker strip,
  *  featured candlestick chart, live paper feed + whale tape. */
 
 /** Market Bias panel (Dec 3): which way are the switched-on strategies
@@ -3895,8 +3960,52 @@ function showSettings() {
         <option value="on" ${state.soundMuted ? '' : 'selected'}>On — beep on open, target and stop</option>
         <option value="off" ${state.soundMuted ? 'selected' : ''}>Off — silent (toasts still show)</option>
       </select></label>
+    <hr>
+    <p><strong>Helius API key (optional)</strong> — your own free Helius key, for Solana wallet data.
+    It is stored in <strong>this browser only</strong> and sent only to Helius, as the RPC query
+    parameter (<code>?api-key=…</code>). It is never written into the code, the repo, or any file.
+    Free tier: 1M credits/month, no card — get one at
+    <a href="https://dashboard.helius.dev" target="_blank" rel="noopener">dashboard.helius.dev</a>.
+    When a key is saved, Helius is tried first, then the phpflux relay, then the public endpoints;
+    with no key saved, the relay is tried first, as before.</p>
+    <label>Helius API key <input id="heliuskey" type="password" value="${esc(state.settings.heliusKey || '')}" placeholder="Paste your Helius key (optional)" autocomplete="off"></label>
+    <p class="muted" id="helius-status">${hasHeliusKey() ? 'A Helius key is saved in this browser — wallet data loads via helius first.' : 'No Helius key saved — wallet data loads via the relay, then the public endpoints.'}</p>
+    <p><button class="btn btn-primary" id="helius-save-btn" type="button">Save Helius key</button>
+    <button class="btn btn-ghost" id="helius-forget-btn" type="button">Forget key</button></p>
     <p><button class="btn btn-ghost" id="clear-cache">Clear cached CoinGecko data</button></p>`;
   $('#modal-confirm').textContent = 'Save';
+  // v8.3: the Helius key has its own Save — it is validated with a
+  // single getBalance call BEFORE it is stored, so a dead key is
+  // never saved silently. The modal's main Save only stores the
+  // CoinGecko key + sound and leaves the Helius key untouched.
+  const heliusSaveBtn = $('#helius-save-btn');
+  if (heliusSaveBtn) heliusSaveBtn.onclick = async () => {
+    const input = $('#heliuskey');
+    const status = $('#helius-status');
+    const key = input ? input.value : '';
+    heliusSaveBtn.disabled = true;
+    heliusSaveBtn.textContent = 'Checking key…';
+    if (status) status.textContent = 'Checking the key with Helius…';
+    const res = await validateHeliusKey(key);
+    heliusSaveBtn.disabled = false;
+    heliusSaveBtn.textContent = 'Save Helius key';
+    if (res.ok) {
+      state.settings.heliusKey = key.trim();
+      storeSet('ts_settings', state.settings);
+      if (status) status.textContent = 'Key works — saved in this browser. Wallet data will load via helius first.';
+    } else if (status) {
+      status.textContent = res.error;
+    }
+  };
+  const heliusForgetBtn = $('#helius-forget-btn');
+  if (heliusForgetBtn) heliusForgetBtn.onclick = () => {
+    state.settings.heliusKey = '';
+    storeSet('ts_settings', state.settings);
+    const input = $('#heliuskey');
+    if (input) input.value = '';
+    const status = $('#helius-status');
+    if (status) status.textContent = 'Key forgotten — wallet data loads via the relay, then the public endpoints.';
+  };
   $('#modal-confirm').onclick = () => {
     state.settings.apiKey = ($('#apikey') || {}).value || '';
     state.settings.keyKind = ($('#keykind') || {}).value || 'demo';
@@ -4212,7 +4321,7 @@ async function init() {
   if (state.ai.enabled) arenaSignalCheck();
   runStockScan();
   setInterval(refreshPrices, CFG.scan.priceRefreshMs);
-  // v8.1 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
+  // v8.3 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
   // and a 1-second session clock that updates in place, no re-render.
   pollWhaleTape();
   setInterval(pollWhaleTape, CFG.whaleTape.pollMs);

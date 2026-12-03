@@ -1,6 +1,6 @@
-# Demo video script — TailSqueeze v8 (≤ 3:00, one take per section)
+# Demo video script — TailSqueeze v8.2 (≤ 3:00, one take per section)
 
-**RE-RECORD (v8, Dec 3): the v7 video (2:55) opens on the old Squeezes home — v8 opens on the
+**RE-RECORD (v8.2, Dec 3): the v7 video (2:55) opens on the old Squeezes home — v8 opens on the
 Portfolio tab, so the video must open there too. New first section (0:00–0:25) is the Portfolio
 tab: paste a wallet address (or tap "Try a demo wallet"), total value on top, allocation ring on
 the left, largest holdings on the right, and the estimated P&L underneath — say out loud that the
