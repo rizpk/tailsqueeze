@@ -5,7 +5,7 @@ and checks for the v5 markers. Run any time; it is EXPECTED to FAIL
 against the live site until Riz pushes v8 (the live site is still
 the v2 tree after the Dec 3 rebase took the wrong side — see STATUS.md).
 Usage: python3 tests/live-audit.py
-Exit 0 = live matches the local v8.5 tree. Exit 1 = live is behind.
+Exit 0 = live matches the local v8.7 tree. Exit 1 = live is behind.
 """
 import os
 import sys
@@ -71,7 +71,7 @@ MARKERS = [
     ("coin can live on both tabs", "app.js", "function inTab(c, tab)", True),
     ("no single-tab filter left", "app.js", "co.tab === tab", False),
     # v8 markers (Dec 3 Portfolio tab is home + v7 follow-ups)
-    ("APP_VERSION is v8.5", "app.js", "APP_VERSION = 'v8.5'", True),
+    ("APP_VERSION is v8.7", "app.js", "APP_VERSION = 'v8.7'", True),
     ("Portfolio is the home route", "app.js", "state.lastTab = 'portfolio'", True),
     ("Squeezes has its own route", "app.js", "hash === '#/squeezes'", True),
     ("Portfolio nav is first", "index.html", '<a href="#/">Portfolio</a>', True),
@@ -109,7 +109,38 @@ MARKERS = [
     ("relay first in endpoint list", "config.js", "'https://phpflux.com/solana-rpc.php',", True),
     ("relay label for freshness line", "app.js", "if (host.includes('phpflux')) return 'relay';", True),
     ("all-endpoints error counts relay + direct", "app.js", "relay + direct", True),
-    ("footer shows v8.5", "index.html", "TailSqueeze v8.5 · built 2026-12-03", True),
+    ("footer shows v8.7", "index.html", "TailSqueeze v8.7 · built 2026-12-04", True),
+    ("no v8.6 footer left", "index.html", "TailSqueeze v8.6 ·", False),
+    # v8.7 markers (Dec 4 — Riz's live v8.5 screenshot: 491/500 txs
+    # scanned, Realised +$0.00; the chart's biggest bar had no label.
+    # Diagnosis: all 7 sells-with-basis were tokens now held at 0.0,
+    # and P&L was summed over holdings only, so sold-out realised
+    # profit vanished. Chart rebuilt with a label on every bar.)
+    ("sold-out positions get P&L rows", "app.js", "soldOut: true", True),
+    ("P&L totals sum sold-out rows too", "app.js", "for (const t of perToken) {", True),
+    ("P&L count chips", "app.js", "buysWithCost", True),
+    ("P&L explainer function", "app.js", "pnlExplainerHtml", True),
+    ("explainer says $0 is not made $0", "app.js", "does <strong>not</strong> mean the wallet made $0", True),
+    ("chart labels inside bars when they fit", "app.js", "Label INSIDE the bar when it fits", True),
+    ("chart label space reserved", "app.js", "no label can ever be clipped at the canvas edge", True),
+    ("chart legend names $0.00", "app.js", "$0.00 = no measurable trade", True),
+    ("chart rows exposed for tests", "app.js", "window.__pnlChartRows", True),
+    ("explainer chip CSS", "styles.css", ".pnl-chip", True),
+    ("no v8.6 footer left in app", "app.js", "APP_VERSION = 'v8.6'", False),
+    # v8.6 markers (Dec 3 — Riz's 3 live bugs on v8.5: pills look dead,
+    # AI Mode on with no trade for 30 min, orb animation unverifiable)
+    ("pill second tap jumps to section", "app.js", "tap again to jump to it", True),
+    ("pill tap scrolls drawer into view", "app.js", "d.scrollIntoView({ behavior: 'auto', block: 'start' })", True),
+    ("auto-run toggle", "app.js", 'id="ai-autorun-btn"', True),
+    ("auto-run after scan", "app.js", "maybeAutoRunAi()", True),
+    ("auto-run persisted", "app.js", "ts_ai_autorun", True),
+    ("AI status line", "app.js", 'data-ai-status', True),
+    ("AI status names last run", "app.js", "Last run ${new Date(last.at)", True),
+    ("orb test burst button", "app.js", 'id="orb-test-btn"', True),
+    ("orb status line", "app.js", 'data-orb-status', True),
+    ("orb refresh pulse", "app.js", "orbRefreshPulse", True),
+    ("orb refresh pulse CSS", "styles.css", "orb-refresh-pulse", True),
+    ("flash survives re-renders", "app.js", "sectionFlash", True),
     ("no v8.2 footer left", "index.html", "TailSqueeze v8.2 ·", False),
     # v8.3 markers (Dec 3 — Helius API key support: Riz's own free key,
     # pasted in Settings, stored in this browser only, tried FIRST)
