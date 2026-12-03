@@ -80,7 +80,7 @@ window.TailSqueezeConfig = {
   },
   solanaRpc: 'https://api.mainnet-beta.solana.com',
 
-  // Live dashboard (v3) — large-trade / whale tape feeds.
+  // Live dashboard (v6) — large-trade / whale tape feeds.
   // CoinGecko Pro has NO per-trade endpoint, so large trades come from
   // the two sources that do have one (both free, no key, verified live):
   //   Binance public REST for the 6 lab coins (quoteQty = USD size,

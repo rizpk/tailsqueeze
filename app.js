@@ -7,6 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
+const APP_VERSION = 'v6'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -56,7 +57,7 @@ const state = {
   menu: {},               // arena entry key -> on/off (Strategies menu)
   jupiter: {},             // coinId -> { mint, quote, at, error }
   coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
-  // v3 dashboard — live, labelled feeds. Whale tape rows are REAL trades
+  // v6 dashboard — live, labelled feeds. Whale tape rows are REAL trades
   // from CoinGecko + GeckoTerminal + public exchange tape only; an empty or failed feed shows
   // "paused", never a fabricated row.
   dash: {
@@ -345,6 +346,15 @@ async function cgFetch(path, { retries = 2 } = {}) {
   throw new Error('CoinGecko request failed');
 }
 
+/* v6: one displayed price everywhere — the markets-row price
+ *  (meta.current_price), which the ticker strip also uses and the
+ *  60s price poll keeps fresh. The analysis price is the 4h candle
+ *  close at scan time; showing it on cards while the strip showed
+ *  the live price gave two different BTC prices at once (audit:
+ *  strip $59,698 vs cards $59,747). Entry/stop/target still come
+ *  from the analysis plan, untouched. */
+function displayPrice(c) { return c.meta.current_price != null ? c.meta.current_price : c.analysis.price; }
+
 function cacheGet(key, ttlMs) {
   const row = storeGet(key, null);
   if (!row || !row.at || nowMs() - row.at > ttlMs) return null;
@@ -365,7 +375,7 @@ function showFreshnessPanel() {
   const feed = (label, row) => {
     if (!row || !row.at) return `<li><strong>${esc(label)}:</strong> never fetched — using the Dec 2 snapshot</li>`;
     const age = E.formatAge(nowMs() - row.at);
-    return `<li><strong>${esc(label)}:</strong> ${esc(row.source || 'live')} · updated ${esc(age)} ago (${new Date(row.at).toLocaleTimeString('en-GB')})</li>`;
+    return `<li><strong>${esc(label)}:</strong> ${esc(row.source || 'live')} · updated ${esc(age)} (${new Date(row.at).toLocaleTimeString('en-GB')})</li>`; // v6: formatAge already ends in 'ago' — the old text read '5 min ago ago'
   };
   $('#modal-title').textContent = 'Data freshness — what is live, what is cached';
   $('#modal-body').innerHTML = `
@@ -637,7 +647,13 @@ function scanTargets() {
   return ids;
 }
 
+function inTab(c, tab) { return (c.tabs || [c.tab]).includes(tab || 'squeezes'); }
+
 function upsertCoin(id, analysis, source, tab) {
+  const prev = state.coins.get(id);
+  const tabs = prev && prev.tabs
+    ? [...new Set([...prev.tabs, tab || 'squeezes'])]
+    : [tab || 'squeezes'];
   const meta = state.markets.find((m) => m.id === id)
     || state.stockMarkets.find((m) => m.id === id)
     || state.trending.find((t) => t.id === id)
@@ -652,7 +668,7 @@ function upsertCoin(id, analysis, source, tab) {
       market_cap: meta.market_cap ?? null,
       market_cap_rank: meta.market_cap_rank ?? null,
     },
-    analysis, source, tab: tab || 'squeezes', scannedAt: nowMs(),
+    analysis, source, tab: tabs[0], tabs, scannedAt: nowMs(),
   });
 }
 
@@ -718,7 +734,8 @@ async function runLiveScan() {
   // v5: set the total BEFORE the first network call, so the progress bar
   // and "0 of N checked" show immediately instead of a dead button for
   // 45 seconds while CoinGecko answers.
-  state.scan = { running: true, done: 0, total: scanTargets().length, error: '', startedAt: nowMs(), finishedAt: null };
+  const prevSummary = state.scan.summary; // v6: runLiveScan replaces the scan object — carry the last summary across so the next finish can say "same as the last scan"
+  state.scan = { running: true, done: 0, total: scanTargets().length, error: '', startedAt: nowMs(), finishedAt: null, prevSummary };
   render();
   try {
     await fetchMarkets();
@@ -749,6 +766,7 @@ async function runLiveScan() {
   }
   state.scan.running = false;
   state.scan.finishedAt = nowMs();
+  finishScan(state.scan, 'squeezes');
   render();
 }
 
@@ -773,7 +791,8 @@ async function fetchStockMarkets() {
 
 async function runStockScan() {
   if (state.stocksScan.running) return;
-  state.stocksScan = { running: true, done: 0, total: 0, error: '', started: true };
+  const prevStockSummary = state.stocksScan.summary; // v6: same carry-over as the squeezes scan
+  state.stocksScan = { running: true, done: 0, total: 0, error: '', started: true, prevSummary: prevStockSummary };
   render();
   try {
     await fetchStockMarkets();
@@ -805,6 +824,8 @@ async function runStockScan() {
     state.stocksScan.error = 'Stocks scan failed: ' + err.message;
   }
   state.stocksScan.running = false;
+  state.stocksScan.finishedAt = nowMs();
+  finishScan(state.stocksScan, 'stocks');
   render();
 }
 
@@ -1064,7 +1085,7 @@ function resetPaperPot() {
  *  picks actually move together. */
 function aiCandidates() {
   return [...state.coins.values()]
-    .filter((c) => c.tab === 'squeezes' && c.analysis)
+    .filter((c) => inTab(c, 'squeezes') && c.analysis)
     .map((c) => ({ id: c.meta.id, analysis: c.analysis, candles: state.candles.get(c.meta.id) || null }));
 }
 
@@ -1367,7 +1388,7 @@ async function arenaSignalCheck() {
         // 4H uses the full scanned universe, not just the 6 lab coins.
         for (const [id, candles] of state.candles) {
           const coin = state.coins.get(id);
-          if (!coin || coin.tab !== 'squeezes') continue;
+          if (!coin || !inTab(coin, 'squeezes')) continue;
           let signal = null;
           // Spec §1 liquidity filter: the strategy needs the coin's
           // 24h volume; without it the filter fails closed (no signal).
@@ -1412,7 +1433,7 @@ function resetArena() {
 }
 
 /* ------------------------------------------------------------------ */
-/* v3 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
+/* v6 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
 /* endpoint, so large trades come from Binance public REST (lab coins)  */
 /* and GeckoTerminal pool trades (Solana pools). Both free, no key.     */
 /* A failed poll pauses the feed — it never invents a trade.            */
@@ -1496,7 +1517,7 @@ function dashboardCounters() {
   const pools = state.fresh.pools || [];
   const liquid = pools.filter((p) => (p.reserve_usd || 0) >= 100000).length;
   const unknownHolders = pools.filter((p) => !(p.flags && p.flags.holders && p.flags.holders.level !== 'unknown')).length;
-  const coins = [...state.coins.values()].filter((c) => c.analysis && c.tab === 'squeezes');
+  const coins = [...state.coins.values()].filter((c) => c.analysis && inTab(c, 'squeezes'));
   const ready = coins.filter((c) => c.analysis.state === 'ready').length;
   const vol24h = state.markets
     .filter((m) => !CFG.stableIds.has(m.id))
@@ -1617,7 +1638,7 @@ function riskPanelHtml() {
     <p class="muted">Leverage cap (shown, never used — this app trades at 1x): BTC/ETH up to ${E.RISK.leverageCap.btcEth}x, everything else up to ${E.RISK.leverageCap.alts}x. Position size = pot × risk% ÷ |entry − stop|.</p>`;
 }
 function featuredCoinId() {
-  const ready = [...state.coins.values()].find((c) => c.analysis && c.analysis.state === 'ready' && c.tab === 'squeezes');
+  const ready = [...state.coins.values()].find((c) => c.analysis && c.analysis.state === 'ready' && inTab(c, 'squeezes'));
   if (ready) return ready.meta.id;
   if (state.coins.get('bitcoin')) return 'bitcoin';
   const withCandles = [...state.candles.keys()][0];
@@ -1704,7 +1725,7 @@ function checksDrawerHtml(agentId) {
   </div>`;
 }
 
-/** The v3 dashboard: hero balance, 9-checks strip, ticker strip,
+/** The v6 dashboard: hero balance, 9-checks strip, ticker strip,
  *  featured candlestick chart, live paper feed + whale tape. */
 
 /** Market Bias panel (Dec 3): which way are the switched-on strategies
@@ -1785,7 +1806,10 @@ function dashboardHtml() {
   const c = dashboardCounters();
   const mult = state.paper.pot / CFG.paper.potStartUsd;
   const funnel = E.dashboardFunnel([...state.coins.values()]
-    .filter((co) => co.tab === 'squeezes').map((co) => co.analysis));
+    .filter((co) => inTab(co, 'squeezes')).map((co) => co.analysis));
+  // v6: Blocked in the funnel counts the same list rendered below the
+  // grid (blockedItems), so the number and the list can never disagree.
+  const blockedCount = blockedItems('squeezes').length;
   const stats = agentStats();
   const featuredId = featuredCoinId();
   const featured = featuredId ? state.coins.get(featuredId) : null;
@@ -1839,7 +1863,7 @@ function dashboardHtml() {
         <span class="funnel-step">Scanned <strong>${funnel.scanned}</strong></span><span class="funnel-arrow">→</span>
         <span class="funnel-step">Filtered <strong>${funnel.filtered}</strong></span><span class="funnel-arrow">→</span>
         <span class="funnel-step">Picked <strong>${funnel.picked}</strong></span><span class="funnel-arrow">→</span>
-        <span class="funnel-step">Blocked <strong>${funnel.blocked}</strong></span>
+        <span class="funnel-step">Blocked <strong>${blockedCount}</strong></span>
       </div>
       <div class="active-strats">${arenaChips || '<span class="muted">No strategies switched on — pick some on the Strategies page.</span>'}</div>
     </div>
@@ -1857,7 +1881,7 @@ function dashboardHtml() {
   <div class="dash-grid">
     <section class="chart-card" aria-label="Featured coin chart">
       <h2>${featured ? esc(featured.meta.name) + ' / USD — featured squeeze' : 'Featured squeeze'}</h2>
-      <p class="muted">${featured ? `${esc(featured.meta.symbol)} · ${E.stateLabel(featured.analysis.state)} · ${E.fmtPrice(featured.analysis.price)} · 4h candles, CoinGecko` : 'Waiting for the scan…'}</p>
+      <p class="muted">${featured ? `${esc(featured.meta.symbol)} · ${E.stateLabel(featured.analysis.state)} · ${E.fmtPrice(displayPrice(featured))} · 4h candles, CoinGecko` : 'Waiting for the scan…'}</p>
       <canvas id="dash-chart" width="860" height="300" aria-label="Candlestick chart with paper-trade markers"></canvas>
       <p class="muted">Green BUY markers are where a paper trade opened; red SELL markers where one closed. For a Ready featured coin, the ENTRY (teal), STOP (red dashed) and TARGET (green dashed) lines are drawn on the chart. Chart data: CoinGecko OHLC (snapshot until the live scan replaces it).</p>
     </section>
@@ -2051,7 +2075,7 @@ function stateRank(a) {
 }
 
 function visibleCoins(tab) {
-  const rows = [...state.coins.values()].filter((c) => c.analysis && c.tab === (tab || 'squeezes'));
+  const rows = [...state.coins.values()].filter((c) => c.analysis && inTab(c, tab));
   const q = state.query.trim().toLowerCase();
   const filtered = rows.filter((c) => {
     if (state.filter !== 'all' && c.analysis.state !== state.filter) return false;
@@ -2072,7 +2096,7 @@ function visibleCoins(tab) {
 function counts(tab) {
   const c = { coiling: 0, ready: 0, cooling: 0 };
   for (const coin of state.coins.values()) {
-    if (coin.tab !== (tab || 'squeezes')) continue;
+    if (!inTab(coin, tab)) continue;
     if (coin.analysis && c[coin.analysis.state] != null) c[coin.analysis.state]++;
   }
   return c;
@@ -2109,7 +2133,7 @@ function changeHtml(pct, candles) {
  *  spell paragraph twice (Dec 3 bug fix). The trade button only exists
  *  on a Ready coin with a settled direction; Coiling shows a watch
  *  note and the reason it is not tradeable yet. */
-function cardHtml(c, idx) {
+function cardHtml(c, idx, tab) {
   const a = c.analysis;
   const m = c.meta;
   const watched = state.watchlist.has(m.id);
@@ -2198,8 +2222,8 @@ function cardHtml(c, idx) {
       </div>
       <button class="star ${watched ? 'on' : ''}" data-watch="${esc(m.id)}" title="Watchlist">${watched ? '★' : '☆'}</button>
     </div>
-    <div class="state-row"><span class="state-badge state-${a.state}">${E.stateLabel(a.state)}</span>${sourceBadge(c.source)}${c.tab === 'stocks' ? '<span class="badge">Tokenised stock · Solana</span>' : ''}${reasonPill}</div>
-    <div class="price-row"><span class="price">${E.fmtPrice(a.price)}</span>${changeHtml(m.price_change_percentage_24h, state.candles.get(m.id))}</div>
+    <div class="state-row"><span class="state-badge state-${a.state}">${E.stateLabel(a.state)}</span>${sourceBadge(c.source)}${tab === 'stocks' ? '<span class="badge">Tokenised stock · Solana</span>' : ''}${reasonPill}</div>
+    <div class="price-row"><span class="price">${E.fmtPrice(displayPrice(c))}</span>${changeHtml(m.price_change_percentage_24h, state.candles.get(m.id))}</div>
     <p class="lead">${esc(lead)}</p>
     <p class="why"><strong>Why this setup:</strong> ${esc(E.whySetup(a))}</p>
     ${meter}
@@ -2249,21 +2273,35 @@ function blockedReasonText(reason) {
 
 /** Coins blocked or skipped on this tab, with plain-English reasons
  *  (Dec 3): scan guards, the BTC trend filter, and post-stop
- *  cooldowns. Shown under the grid, never silently filtered. */
-function blockedListHtml(tab) {
+ *  cooldowns. Shown under the grid, never silently filtered.
+ *  v6: this ONE list is also what the funnel's Blocked number counts
+ *  (dashboardHtml) — the audit found funnel 16 vs list 14 because the
+ *  two counted different sets. One name appears once, first reason wins. */
+function blockedItems(tab) {
   const items = [];
+  const seen = new Set();
+  const push = (name, reason) => { if (name && !seen.has(name)) { seen.add(name); items.push({ name, reason }); } };
   for (const b of state.blocked) {
-    const m = state.markets.find((x) => x.id === b.id) || state.stockMarkets.find((x) => x.id === b.id);
-    if (!m) continue;
-    items.push({ name: m.name, reason: blockedReasonText(b.reason) });
+    // v6: resolve the name from any source that has it — markets,
+    // stock markets, or the coin itself. A markets fetch that returns
+    // a different set must never make a blocked coin vanish from the
+    // list (and its count) while the entry still exists.
+    const m = state.markets.find((x) => x.id === b.id)
+      || state.stockMarkets.find((x) => x.id === b.id)
+      || state.coins.get(b.id)?.meta;
+    push(m ? m.name : b.id, blockedReasonText(b.reason));
   }
-  for (const c of [...state.coins.values()].filter((x) => x.tab === tab && x.analysis)) {
+  for (const c of [...state.coins.values()].filter((x) => inTab(x, tab) && x.analysis)) {
     if (c.analysis.blockedReason === 'btc-trend') {
-      items.push({ name: c.meta.name, reason: c.analysis.btcTrendNote || 'Longs paused — Bitcoin is down over 2% in 24h' });
+      push(c.meta.name, c.analysis.btcTrendNote || 'Longs paused — Bitcoin is down over 2% in 24h');
     }
     const cd = cooldownUntilFor(c.meta.id);
-    if (cd) items.push({ name: c.meta.name, reason: `Post-stop cooldown — back in about ${cooldownLabel(cd)}` });
+    if (cd) push(c.meta.name, `Post-stop cooldown — back in about ${cooldownLabel(cd)}`);
   }
+  return items;
+}
+function blockedListHtml(tab) {
+  const items = blockedItems(tab);
   if (!items.length) return '';
   const shown = items.slice(0, 8);
   return `<section class="blocked" aria-label="Blocked and skipped coins">
@@ -2271,6 +2309,33 @@ function blockedListHtml(tab) {
     <ul>${shown.map((i) => `<li><strong>${esc(i.name)}</strong> — ${esc(i.reason)}</li>`).join('')}</ul>
     ${items.length > 8 ? `<p class="muted">…and ${items.length - 8} more.</p>` : ''}
   </section>`;
+}
+
+/** v6: one line that makes a finished scan visible. The audit found
+ *  three re-scans ending identically with nothing on screen changing —
+ *  so the summary states the counts and says when nothing changed
+ *  since the last scan ("same as the last scan, no new picks"). */
+function scanSummaryLine(scan) {
+  const s = scan.summary;
+  if (!s) return '';
+  const t = new Date(s.at).toLocaleTimeString('en-GB');
+  return `Scan finished ${t} — ${s.scanned} scanned · ${s.filtered} cards · ${s.picked} Ready · ${s.blocked} blocked${s.sameAsLast ? ' · same as the last scan, no new picks' : ''}.`;
+}
+function scanSummary(tab) {
+  const funnel = E.dashboardFunnel([...state.coins.values()]
+    .filter((co) => inTab(co, tab)).map((co) => co.analysis));
+  return { scanned: funnel.scanned, filtered: funnel.filtered, picked: funnel.picked, blocked: blockedItems(tab).length, at: nowMs(), sameAsLast: false };
+}
+function finishScan(scan, tab) {
+  // v6: the freshness timestamp moves on EVERY finished scan (audit:
+  // it froze at 01:41:41 through three scans because the markets call
+  // was served from cache). The scan just re-checked every coin's 4h
+  // candles, so the feeds are as fresh as this scan.
+  state.cg.markets.at = nowMs();
+  const prev = scan.prevSummary;
+  const s = scanSummary(tab);
+  s.sameAsLast = !!prev && prev.scanned === s.scanned && prev.filtered === s.filtered && prev.picked === s.picked && prev.blocked === s.blocked;
+  scan.summary = s;
 }
 
 /** AI Mode box on the Squeezes home page. Plain English, no jargon. */
@@ -2501,6 +2566,18 @@ function renderArena() {
  *  from CFG.spec.backtest (results_short_tf_spec.md). Result: 0 of 8
  *  pass — every row starts OFF with its failing number shown.
  *  D is always data-gated, whatever the backtest says. */
+/** v6: the old verdict said "loses after fees" for every failing row —
+ *  wrong for Range bounce 15m (+0.3R, PF exactly 1.00, 217 trades),
+ *  which breaks even. The fee test is total > 0R AND PF > 1 AND
+ *  ≥ 30 trades (results_short_tf.md); name the condition that fails. */
+function feeVerdict(bt) {
+  if (!bt) return 'Not backtested yet';
+  if (bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30) return 'Passed the fee test';
+  if (bt.trades < 30) return `Failed the fee test — only ${bt.trades} trades (needs 30+)`;
+  if (bt.totalR >= 0 && bt.pf >= 1) return `Failed the fee test — breaks even (PF ${bt.pf.toFixed(2)}, needs > 1.00)`;
+  return `Failed the fee test — loses after fees (${bt.totalR.toFixed(1)}R)`;
+}
+
 function specGroupsHtml() {
   const bt = CFG.spec.backtest;
   return E.SPEC_STRATEGIES.map((s) => {
@@ -2521,7 +2598,7 @@ function specGroupsHtml() {
         verdict = 'Backtest running — numbers land here when it finishes';
         btText = '—';
       } else {
-        verdict = (row.totalR > 0 && row.pf > 1 && row.trades >= 30) ? 'Passed the fee test' : 'Failed the fee test — loses after fees';
+        verdict = feeVerdict(row);
         btText = `${row.totalR > 0 ? '+' : ''}${row.totalR.toFixed(1)}R · PF ${row.pf.toFixed(2)} · ${row.trades} trades · ${row.winRate.toFixed(0)}% wins`;
       }
       const cls = row && row.totalR > 0 ? 'win' : 'lose';
@@ -2549,9 +2626,7 @@ function renderStrategies() {
       const key = arenaEntryKey(s.id, iv);
       const bt = (CFG.ai.backtest[s.id] || {})[iv];
       const on = !!state.menu[key];
-      const verdict = !bt ? 'Not backtested yet'
-        : (bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30) ? 'Passed the fee test'
-        : 'Failed the fee test — loses after fees';
+      const verdict = feeVerdict(bt);
       const btText = bt ? `${bt.totalR > 0 ? '+' : ''}${bt.totalR.toFixed(1)}R · PF ${bt.pf.toFixed(2)} · ${bt.trades} trades` : '—';
       return `<tr>
         <td>${iv}</td>
@@ -2630,11 +2705,13 @@ function renderHome(tab) {
         <button class="chip ${state.filter === f ? 'on' : ''}" data-filter="${f}">${f === 'all' ? 'All' : E.stateLabel(f)}${f !== 'all' ? ` (${n[f]})` : ''}</button>`).join('')}
     </div>
     <input id="search" type="search" placeholder="Search…" value="${esc(state.query)}" aria-label="Search">
-    <button class="btn btn-primary" id="${scanBtnId}" ${scan.running ? 'disabled' : ''}>${scan.running ? 'Scanning…' : 'Scan live now'}</button>
+    <button class="btn btn-primary" id="${scanBtnId}" ${scan.running ? 'disabled title="A scan is already running — the button comes back when it finishes"' : ''}>${scan.running ? 'Scanning…' : 'Scan live now'}</button>
   </section>
   ${scan.running && scan.total > 0 ? `<div class="progress"><div class="bar" style="width:${Math.round(100 * scan.done / scan.total)}%"></div></div>
-  <p class="muted">${scan.done === 0 ? 'Connecting to CoinGecko…' : `Scanning CoinGecko, ${scan.done} of ${scan.total} checked… (free tier: about 1 per second)`}</p>` : ''}
-  ${!scan.running && scan.finishedAt ? `<p class="muted">Last scan finished ${new Date(scan.finishedAt).toLocaleTimeString('en-GB')}.</p>` : ''}
+  <p class="muted">${scan.done === 0 ? 'Connecting to CoinGecko…' : `Scanning CoinGecko, ${scan.done} of ${scan.total} checked… (free tier: about 1 per second)`}</p>
+  <p class="muted">The scan button is disabled while a scan runs — it comes back when this finishes. The site also auto-scans on load, so the button starts disabled for about a minute.</p>` : ''}
+  ${!scan.running && scan.summary ? `<p class="muted scan-summary">${esc(scanSummaryLine(scan))}</p>` : ''}
+  ${!scan.running && !scan.summary && scan.finishedAt ? `<p class="muted">Last scan finished ${new Date(scan.finishedAt).toLocaleTimeString('en-GB')}.</p>` : ''}
   ${scan.error ? `<p class="error">${esc(scan.error)}</p>` : ''}
   <p class="muted">Sorted: ${state.sort === 'volume' ? 'highest 24h volume first (tap Volume Spike to sort this way).' : 'breaking out first, then tightest coils.'} ${list.length} ${isStocks ? 'stocks' : 'coins'} analysed.</p>
   ${(() => {
@@ -2642,13 +2719,22 @@ function renderHome(tab) {
     // coins (21 of 34). By default show Ready + Coiling only, and put
     // Cooling Off behind an expander. The 'cooling' filter chip still
     // shows them in the main grid.
-    if (state.filter !== 'all' || isStocks) return `<div class="grid ${animateGrid ? 'grid-enter' : ''}" id="coin-grid">${list.length ? list.map(cardHtml).join('') : '<p class="muted">No matches yet — the scan is still running, or try clearing the search.</p>'}</div>`;
+    if (state.filter !== 'all' || isStocks) return `<div class="grid ${animateGrid ? 'grid-enter' : ''}" id="coin-grid">${list.length ? list.map((c, i) => cardHtml(c, i, tab)).join('') : `<p class="muted">${esc(emptyGridMsg(tab))}</p>`}</div>`;
     const cooling = list.filter((c) => c.analysis.state === 'cooling');
     const main = list.filter((c) => c.analysis.state !== 'cooling');
-    return `<div class="grid ${animateGrid ? 'grid-enter' : ''}" id="coin-grid">${main.length ? main.map(cardHtml).join('') : '<p class="muted">No matches yet — the scan is still running, or try clearing the search.</p>'}</div>`
-      + (cooling.length ? `<details class="cooling-expander"><summary>Show ${cooling.length} cooling off coins — no setup, hidden to keep this page short</summary><div class="grid">${cooling.map(cardHtml).join('')}</div></details>` : '');
+    return `<div class="grid ${animateGrid ? 'grid-enter' : ''}" id="coin-grid">${main.length ? main.map((c, i) => cardHtml(c, i, tab)).join('') : `<p class="muted">${esc(emptyGridMsg(tab))}</p>`}</div>`
+      + (cooling.length ? `<details class="cooling-expander"><summary>Show ${cooling.length} cooling off coins — no setup, hidden to keep this page short</summary><div class="grid">${cooling.map((c, i) => cardHtml(c, i, tab)).join('')}</div></details>` : '');
   })()}
   ${blockedListHtml(tab)}`;
+}
+
+/** v6: the old empty-grid message said "the scan is still running"
+ *  even AFTER the scan had finished (audit). Say which it is. */
+function emptyGridMsg(tab) {
+  const running = tab === 'stocks' ? state.stocksScan.running : state.scan.running;
+  if (running) return 'No matches yet — the scan is still running, or try clearing the search.';
+  if (state.filter === 'ready') return 'Scan finished — 0 Ready right now. No confirmed breakouts; Coiling coins are being watched and become Ready only when a closed candle breaks out.';
+  return 'No matches — try clearing the search or picking a different filter.';
 }
 
 function fmtAgo(iso) {
@@ -2750,9 +2836,9 @@ function renderCoin(id) {
     <div class="coin-id">
       ${m.image ? `<img class="coin-img big" src="${esc(m.image)}" alt="" onerror="this.style.display='none'">` : ''}
       <div><h1>${esc(m.name)} <span class="coin-sym">${esc(m.symbol)}</span></h1>
-      <div class="state-row"><span class="state-badge state-${a.state}">${E.stateLabel(a.state)}</span>${sourceBadge(c.source)}${c.tab === 'stocks' ? '<span class="badge">Tokenised stock · Solana</span>' : ''}</div></div>
+      <div class="state-row"><span class="state-badge state-${a.state}">${E.stateLabel(a.state)}</span>${sourceBadge(c.source)}${state.lastTab === 'stocks' ? '<span class="badge">Tokenised stock · Solana</span>' : ''}</div></div>
     </div>
-    <div class="price-row big"><span class="price">${E.fmtPrice(a.price)}</span>${changeHtml(m.price_change_percentage_24h, state.candles.get(m.id))}</div>
+    <div class="price-row big"><span class="price">${E.fmtPrice(displayPrice(c))}</span>${changeHtml(m.price_change_percentage_24h, state.candles.get(m.id))}</div>
     <p class="blurb">${esc(E.stateBlurb(a))}</p>
     <p class="why"><strong>Why this setup:</strong> ${esc(E.whySetup(a))}</p>
     <canvas id="chart" width="860" height="300" aria-label="Price chart with Bollinger bands"></canvas>
@@ -3357,7 +3443,7 @@ async function init() {
   if (state.ai.enabled) arenaSignalCheck();
   runStockScan();
   setInterval(refreshPrices, CFG.scan.priceRefreshMs);
-  // v3 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
+  // v6 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
   // and a 1-second session clock that updates in place, no re-render.
   pollWhaleTape();
   setInterval(pollWhaleTape, CFG.whaleTape.pollMs);

@@ -504,13 +504,30 @@ merge, or a fresh clone + copy + push — never a rebase with
   the fix are genuine strategy losses — the lab says all short
   intervals lose; the app does not hide that.
 
+## v6 — Dec 3 live-audit fixes (local only, NOT deployed — ready for Riz to upload / git-push)
+
+Built from the cloud-browser live audit of v5 (Dec 3, 01:41–01:49 PKT):
+scan button looked dead, freshness timestamp froze, Blocked count
+disagreed with the list, strip vs card prices differed, Ready filter
+message was stale, no version on the site, Range bounce 15m's verdict
+contradicted its numbers. All fixed; the Proof timeframe caveat was
+already on the page. Two more real bugs surfaced in the v6 DOM test
+and were fixed too: the background Stocks scan flipped shared coins'
+single `tab` field to 'stocks', stealing 12 coins off the Squeezes
+home (coins now carry a `tabs` list); and "same as the last scan"
+never fired because `runLiveScan` replaces the scan object (the
+previous summary is now carried across). Verified locally: node tests
+6/6, `tests/live-audit.py` 28/28 against the local tree
+(`TS_AUDIT_BASE=file://…`), new `tests/v6-smoke.py` 10/10 in real
+Chromium (stubbed transport). Full list in STATUS.md.
+
 ## Colour scheme (v4 — dark obsidian by default, light toggle)
 
 ## Files
 
 ```
 index.html            shell + nav (5 core items + More drawer) + theme boot (obsidian default)
-app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v4 dashboard + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
+app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v6 dashboard + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
 squeeze.js            pure engine: Bollinger squeeze + freshFlags + largeTrades/funnel/whale stats + spec A–D (Keltner, VWAP, liquidity filter) + risk engine + confirmed-breakout/stop-floor/cooldown/BTC-filter/correlation/friction/arenaRecommend/biasVerdict (Node + browser)
 config.js             endpoints, thresholds, no secrets; agents, whale tape, high-winrate numbers, spec fees/slippage/risk, sound + whale max-visible
 styles.css            Dark obsidian (default) + light terminal toggle; compression meter, payoff bar, checks strip/drawer, bias panel, stagger, pot pill
