@@ -2,10 +2,10 @@
 """TailSqueeze live-audit test (no browser, no DOM).
 Fetches the PUBLIC live files from https://rizpk.github.io/tailsqueeze/
 and checks for the v5 markers. Run any time; it is EXPECTED to FAIL
-against the live site until Riz pushes v7 (the live site is still
+against the live site until Riz pushes v8 (the live site is still
 the v2 tree after the Dec 3 rebase took the wrong side — see STATUS.md).
 Usage: python3 tests/live-audit.py
-Exit 0 = live matches the local v7 tree. Exit 1 = live is behind.
+Exit 0 = live matches the local v8 tree. Exit 1 = live is behind.
 """
 import os
 import sys
@@ -36,8 +36,9 @@ MARKERS = [
     ("Strategies Live matrix", "app.js", "Strategies Live", True),
     ("win-count recommendation", "app.js", "arenaRecommend", True),
     # v6 markers (Dec 3 live-audit fixes)
-    ("version in footer", "index.html", "TailSqueeze v7", True),
-    ("v7 header in app.js", "app.js", "v7 dashboard", True),
+    ("version in footer", "index.html", "TailSqueeze v8", True),
+    ("v8 header in app.js", "app.js", "v8 dashboard", True),
+    ("no v7 header left", "app.js", "v7 dashboard", False),
     ("no v6 header left", "app.js", "v6 dashboard", False),
     ("no v3 header left", "app.js", "v3 dashboard", False),
     # v7 markers (Dec 3 modal fix — "Run all best trades" dialog had no
@@ -67,6 +68,24 @@ MARKERS = [
     ("honest empty-grid message", "app.js", "Scan finished — 0 Ready right now", True),
     ("coin can live on both tabs", "app.js", "function inTab(c, tab)", True),
     ("no single-tab filter left", "app.js", "co.tab === tab", False),
+    # v8 markers (Dec 3 Portfolio tab is home + v7 follow-ups)
+    ("APP_VERSION is v8", "app.js", "APP_VERSION = 'v8'", True),
+    ("Portfolio is the home route", "app.js", "state.lastTab = 'portfolio'", True),
+    ("Squeezes has its own route", "app.js", "hash === '#/squeezes'", True),
+    ("Portfolio nav is first", "index.html", '<a href="#/">Portfolio</a>', True),
+    ("address validation", "app.js", "function validateSolanaAddress", True),
+    ("base58 decodes to 32 bytes", "app.js", "bytes.length !== 32", True),
+    ("Phantom install message", "app.js", "Phantom not installed — install it here", True),
+    ("Phantom install link", "app.js", "https://phantom.com/download", True),
+    ("portfolio RPC holdings", "app.js", "getTokenAccountsByOwner", True),
+    ("GeckoTerminal batch prices", "app.js", "token_price", True),
+    ("allocation ring", "app.js", "conic-gradient", True),
+    ("estimated P&L", "app.js", "function estimatePnl", True),
+    ("P&L labelled estimated", "app.js", "Estimated", True),
+    ("P&L window stated", "app.js", "last ${pnl.window} transactions", True),
+    ("Arena freshness line", "app.js", "function arenaFreshnessHtml", True),
+    ("price refresh is 30s", "config.js", "priceRefreshMs: 30 * 1000", True),
+    ("no v7 version left", "index.html", "TailSqueeze v7", False),
 ]
 
 

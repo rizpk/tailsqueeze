@@ -2,7 +2,7 @@
 smoke-live-stubbed.py — the VM's Chromium cannot tunnel the egress
 proxy, so CoinGecko/Jupiter are answered from the real Dec 2 snapshot).
 Checks the Dec 3 live-audit fixes in a real browser render:
-  1. footer shows the current version (v7)
+  1. footer shows the current version (v8)
   2. a finished scan shows a visible scan summary; a manual re-scan
      with identical results says "same as the last scan, no new picks"
   3. Strategies: Range bounce 15m says "breaks even (PF 1.00…)", not
@@ -77,14 +77,14 @@ async def main():
                 await route.continue_()
 
         await page.route("**/*", route_handler)
-        await page.goto(BASE, wait_until="domcontentloaded", timeout=30000)
+        await page.goto(BASE + "#/squeezes", wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_selector(".card", timeout=15000)
         await page.wait_for_selector(".badge-live", timeout=60000)
         # wait for the auto-scan to finish (summary appears)
         await page.wait_for_selector(".scan-summary", timeout=120000)
         body = await page.locator("body").inner_text()
 
-        check("footer shows the current version (v7)", "TailSqueeze v7" in body)
+        check("footer shows the current version (v8)", "TailSqueeze v8" in body)
         summary = await page.locator(".scan-summary").inner_text()
         check("scan summary visible after auto-scan",
               summary.startswith("Scan finished"), summary)

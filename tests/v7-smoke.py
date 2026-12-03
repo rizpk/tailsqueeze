@@ -125,7 +125,7 @@ async def main():
                 await route.continue_()
 
         await page.route("**/*", route_handler)
-        await page.goto(BASE, wait_until="domcontentloaded", timeout=30000)
+        await page.goto(BASE + "#/squeezes", wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_selector(".scan-summary", timeout=120000)
 
         seeded = await page.evaluate(SEED_JS)
@@ -260,7 +260,7 @@ async def main():
         await row_1h.click()
         await page.wait_for_timeout(500)
         check("Bollinger 1H toggles Off", not await row_1h.is_checked())
-        await page.goto(BASE, wait_until="domcontentloaded")
+        await page.goto(BASE + "#/squeezes", wait_until="domcontentloaded")
         await page.wait_for_timeout(800)
         home = await page.locator("body").inner_text()
         check("header count drops to 0 strategies active", "0 strategies active" in home)
@@ -270,7 +270,7 @@ async def main():
         await row_1h2.click()
         await page.wait_for_timeout(500)
         check("Bollinger 1H toggles back On", await row_1h2.is_checked())
-        await page.goto(BASE, wait_until="domcontentloaded")
+        await page.goto(BASE + "#/squeezes", wait_until="domcontentloaded")
         await page.wait_for_timeout(800)
         home2 = await page.locator("body").inner_text()
         check("header count back to 1 strategies active", "1 strategies active" in home2)
