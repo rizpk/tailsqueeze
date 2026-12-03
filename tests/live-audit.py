@@ -37,7 +37,8 @@ MARKERS = [
     ("win-count recommendation", "app.js", "arenaRecommend", True),
     # v6 markers (Dec 3 live-audit fixes)
     ("version in footer", "index.html", "TailSqueeze v8", True),
-    ("v8 header in app.js", "app.js", "v8 dashboard", True),
+    ("v8.1 header in app.js", "app.js", "v8.1 dashboard", True),
+    ("no old v8 header left", "app.js", "v8 dashboard", False),
     ("no v7 header left", "app.js", "v7 dashboard", False),
     ("no v6 header left", "app.js", "v6 dashboard", False),
     ("no v3 header left", "app.js", "v3 dashboard", False),
@@ -69,7 +70,7 @@ MARKERS = [
     ("coin can live on both tabs", "app.js", "function inTab(c, tab)", True),
     ("no single-tab filter left", "app.js", "co.tab === tab", False),
     # v8 markers (Dec 3 Portfolio tab is home + v7 follow-ups)
-    ("APP_VERSION is v8", "app.js", "APP_VERSION = 'v8'", True),
+    ("APP_VERSION is v8.1", "app.js", "APP_VERSION = 'v8.1'", True),
     ("Portfolio is the home route", "app.js", "state.lastTab = 'portfolio'", True),
     ("Squeezes has its own route", "app.js", "hash === '#/squeezes'", True),
     ("Portfolio nav is first", "index.html", '<a href="#/">Portfolio</a>', True),
@@ -86,6 +87,20 @@ MARKERS = [
     ("Arena freshness line", "app.js", "function arenaFreshnessHtml", True),
     ("price refresh is 30s", "config.js", "priceRefreshMs: 30 * 1000", True),
     ("no v7 version left", "index.html", "TailSqueeze v7", False),
+    # v8.1 markers (Dec 3 RPC 403 fix — api.mainnet-beta 403s Riz's
+    # browser; app now falls back across 3 public endpoints)
+    ("RPC endpoint list in config", "config.js", "solanaRpcEndpoints", True),
+    ("publicnode fallback endpoint", "config.js", "solana-rpc.publicnode.com", True),
+    ("ankr fallback endpoint", "config.js", "rpc.ankr.com/solana", True),
+    ("RPC timeout per endpoint", "config.js", "solanaRpcTimeoutMs", True),
+    ("fallback helper", "app.js", "function solanaRpcCall", True),
+    ("fallback tries each endpoint", "app.js", "for (const url of endpoints)", True),
+    ("all-endpoints error names the failure", "app.js", "Solana RPC blocked on all", True),
+    ("error offers the demo wallet", "app.js", "or use the demo wallet", True),
+    ("holder check shares the fallback", "app.js", "Shares solanaRpcCall's multi-endpoint fallback", True),
+    ("no direct RPC fetch left in holder check", "app.js", "method: 'getTokenLargestAccounts', params: [mint],", False),
+    ("endpoint shown in freshness line", "app.js", "via ${esc(pf.rpcEndpoint)}", True),
+    ("no v8 footer left", "index.html", "TailSqueeze v8 ·", False),
 ]
 
 
