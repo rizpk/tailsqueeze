@@ -139,8 +139,8 @@ window.TailSqueezeConfig = {
   whaleTape: {
     binanceTradesBase: 'https://data-api.binance.vision/api/v3/trades',
     binanceSymbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
-    largeTradeMinUsd: 1000,   // rows below this are not "large"
-    whaleMinUsd: 10000,       // rows at/above this count as whale trades
+    largeTradeMinUsd: 100000, // v8.5: only $100K+ trades are "large"
+    whaleMinUsd: 100000,      // rows at/above this count as whale trades
     pollMs: 15000,
     maxRows: 30,
     maxVisible: 5,            // only 5 rows are shown; the rest scroll

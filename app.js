@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8.4'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.5'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -57,7 +57,7 @@ const state = {
   menu: {},               // arena entry key -> on/off (Strategies menu)
   jupiter: {},             // coinId -> { mint, quote, at, error }
   coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
-  // v8.3 dashboard — live, labelled feeds. Whale tape rows are REAL trades
+  // v8.5 dashboard — live, labelled feeds. Whale tape rows are REAL trades
   // from CoinGecko + GeckoTerminal + public exchange tape only; an empty or failed feed shows
   // "paused", never a fabricated row.
   dash: {
@@ -88,6 +88,8 @@ const state = {
     totalUsd: null, solUsd: 0, tokenCount: 0, unpriced: 0,
     chg24h: null, at: 0, freshness: 'none', // 'live' | 'cached' | 'stale' | 'none'
     error: '', loading: false, pnl: null, pnlProgress: '',
+    showAllHoldings: false, // v8.5: holdings list is top 10 + toggle
+    showAllPnl: false, // v8.5: P&L table is top 5 by |P&L| + toggle
   },
   portfolioDraft: '', // text typed into a paste box (survives re-renders)
   arenaRefresh: { at: 0, ok: true, stale: false }, // v8.4: 12s price poll freshness
@@ -443,7 +445,7 @@ function showFreshnessPanel() {
       ${feed('CoinGecko trending', state.cg.trending)}
       ${feed('CoinGecko OHLC (4h candles)', state.cg.ohlc)}
       <li><strong>Binance public candles (Arena 1m–15m):</strong> sampled once a minute while AI Mode is on; cached 5 minutes.</li>
-      <li><strong>Whale tape:</strong> Binance public trades + GeckoTerminal pool trades, polled every 15 seconds; a failed poll pauses the feed and says so.</li>
+      <li><strong>Whale tape:</strong> Binance public trades + GeckoTerminal pool trades, polled every 15 seconds, only $100K+ trades shown; a failed poll pauses the feed and says so.</li>
     </ul>
     <p class="muted">If CoinGecko rate-limits us (429), the last good data stays on screen with a Stale badge and its age, and refreshes on the next scan.</p>`;
   const confirmBtn = $('#modal-confirm');
@@ -1289,6 +1291,58 @@ function portfolioRingHtml(holdings) {
   </div>`;
 }
 
+
+/** v8.5: per-token realised+unrealised bar chart (plain canvas, no
+ *  library). Two thin bars per token — realised above, unrealised
+ *  below — green for a gain, red for a loss, labelled in $. Drawn
+ *  from state.portfolio.pnl after render(); a missing canvas or an
+ *  empty P&L is a no-op, never an error. */
+function drawPnlChart() {
+  const canvas = document.getElementById('pnl-chart');
+  const pnl = state.portfolio && state.portfolio.pnl;
+  if (!canvas || !pnl || !pnl.perToken) return;
+  const rows = pnl.perToken
+    .map((t) => ({ sym: t.symbol, r: t.realisedUsd, u: t.unrealisedUsd,
+      tot: (t.realisedUsd || 0) + (t.unrealisedUsd || 0) }))
+    .filter((t) => t.r != null || t.u != null)
+    .sort((a, b) => Math.abs(b.tot) - Math.abs(a.tot))
+    .slice(0, 8);
+  const rowH0 = 2 * 9 + 8 + 14;
+  // v8.5: grow the canvas to fit the bars (up to 8 tokens) so no bar
+  // is clipped below the fold; resizing clears the canvas, so draw after.
+  canvas.height = 28 + Math.max(1, Math.min(8, rows.length)) * rowH0 + 10;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--muted') || '#8B94A7';
+  ctx.font = '12px system-ui, sans-serif';
+  if (!rows.length) { ctx.fillText('No realised or unrealised P&L in this window.', 12, 24); return; }
+  const maxAbs = Math.max(...rows.flatMap((t) => [Math.abs(t.r || 0), Math.abs(t.u || 0), 0.01]));
+  const labelW = 64, padR = 70, barH = 9, gap = 8, rowH = 2 * barH + gap + 14;
+  const hasNeg = rows.some((t) => (t.r || 0) < 0 || (t.u || 0) < 0);
+  const zeroX = hasNeg ? labelW + (W - labelW - padR) / 2 : labelW;
+  const scale = (W - labelW - padR - (hasNeg ? (W - labelW - padR) / 2 : 0)) / maxAbs;
+  ctx.fillStyle = '#8B94A7';
+  ctx.fillText('Realised (top bar) · Unrealised (bottom bar) — green gain, red loss', labelW, 14);
+  rows.forEach((t, i) => {
+    const y = 28 + i * rowH;
+    ctx.fillStyle = '#E8ECF1';
+    ctx.fillText(t.sym.slice(0, 8), 8, y + barH + 4);
+    [['r', t.r, y], ['u', t.u, y + barH + 2]].forEach(([kind, v, by]) => {
+      if (v == null) return;
+      const w = Math.abs(v) * scale;
+      ctx.fillStyle = v >= 0 ? '#34D399' : '#F87171';
+      if (v >= 0) ctx.fillRect(zeroX, by, w, barH);
+      else ctx.fillRect(zeroX - w, by, w, barH);
+      ctx.fillStyle = v >= 0 ? '#34D399' : '#F87171';
+      const lab = (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2);
+      ctx.fillText(lab, v >= 0 ? zeroX + w + 4 : Math.max(4, zeroX - w - ctx.measureText(lab).width - 4), by + barH);
+    });
+  });
+  ctx.strokeStyle = '#8B94A7';
+  ctx.beginPath(); ctx.moveTo(zeroX, 22); ctx.lineTo(zeroX, 28 + rows.length * rowH - 8); ctx.stroke();
+}
+
 function portfolioPnlHtml() {
   const pf = state.portfolio;
   if (pf.demo) {
@@ -1302,7 +1356,15 @@ function portfolioPnlHtml() {
   const fmtSigned = (v) => (v == null ? '—' : (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2));
   const fmtPrice = (v) => (v == null ? '—' : '$' + (v >= 1 ? v.toFixed(4) : v >= 0.01 ? v.toFixed(6) : v.toFixed(8)));
   const fmtQty = (v) => (v == null || !v ? '—' : v.toLocaleString('en-US', { maximumFractionDigits: 2 }));
-  const rows = pnl.perToken.map((t) => {
+  // v8.5: rank by |total P&L| so the chart and the table lead with the
+  // tokens that moved the wallet most; tokens with no P&L trail.
+  const withTot = pnl.perToken.map((t) => ({ ...t, tot: (t.realisedUsd || 0) + (t.unrealisedUsd || 0),
+    hasPnl: t.realisedUsd != null || t.unrealisedUsd != null }));
+  const ranked = [...withTot].sort((a, b) => (b.hasPnl - a.hasPnl) || (Math.abs(b.tot) - Math.abs(a.tot)));
+  const best = ranked.find((t) => t.hasPnl && t.tot > 0) || null;
+  const worst = [...ranked].reverse().find((t) => t.hasPnl && t.tot < 0) || null;
+  const visible = pf.showAllPnl ? ranked : ranked.slice(0, 5);
+  const rows = visible.map((t) => {
     const realised = t.realisedUsd != null ? fmtSigned(t.realisedUsd) : '—';
     const unrealised = t.unrealisedUsd != null ? fmtSigned(t.unrealisedUsd) : '—';
     const note = t.reason ? `<br><span class="muted">${esc(t.reason)}</span>` : '';
@@ -1317,22 +1379,24 @@ function portfolioPnlHtml() {
     ? `Window: ${new Date(pnl.windowStart * 1000).toLocaleDateString('en-GB')} → ${new Date(pnl.windowEnd * 1000).toLocaleDateString('en-GB')}.`
     : '';
   const skips = [
-    pnl.skippedRateLimited ? `${pnl.skippedRateLimited} transaction(s) skipped — the RPC rate-limited them, even after retries` : '',
+    pnl.skippedRateLimited ? `${pnl.skippedRateLimited} skipped — the RPC rate-limited them, even after retries` : '',
     pnl.skippedMulti ? `${pnl.skippedMulti} multi-token swap leg(s) skipped, not guessed` : '',
-    pnl.noTokenDelta ? `${pnl.noTokenDelta} transaction(s) had no token balance change (SOL transfers / staking / program activity)` : '',
+    pnl.noTokenDelta ? `${pnl.noTokenDelta} had no token balance change (SOL transfers / staking / program activity)` : '',
   ].filter(Boolean).join(' · ');
   return `<h2>Wallet performance — estimated P&amp;L</h2>
   <p><strong>Estimated</strong> — average-cost basis, last ${pnl.window} transactions scanned (${pnl.scanned} found). ${win}
   Realised = (sell price − average buy price) × quantity sold. Unrealised = (current price − average buy price) × quantity held.
-  ${skips ? `<br><span class="muted">${esc(skips)}.</span>` : ''}</p>
-  SOL spent is valued at today's SOL price, not the price on the day — multi-hop swaps and airdrops may be
-  mis-priced. This is a rough estimate, not exact and not tax-accurate.</p>
+  ${skips ? `<br><span class="muted">${esc(skips)}.</span>` : ''}<br><span class="muted">SOL spent is valued at today's SOL price — multi-hop swaps and airdrops may be mis-priced. rough estimate, not exact and not tax-accurate.</span></p>
   <div class="stats">
     <div class="stat"><span>Realised (estimated)</span><strong>${fmtSigned(pnl.realisedUsd)}</strong></div>
     <div class="stat"><span>Unrealised (estimated)</span><strong>${fmtSigned(pnl.unrealisedUsd)}</strong></div>
+    <div class="stat"><span>Best token</span><strong>${best ? esc(best.symbol) + ' ' + fmtSigned(best.tot) : '—'}</strong></div>
+    <div class="stat"><span>Worst token</span><strong>${worst ? esc(worst.symbol) + ' ' + fmtSigned(worst.tot) : '—'}</strong></div>
     <div class="stat"><span>Transactions scanned</span><strong>${pnl.scanned} / ${pnl.window}</strong></div>
   </div>
-  <table class="tbl"><thead><tr><th>Token</th><th>Avg buy</th><th>First buy</th><th>Last sell</th><th>Quantity</th><th>Realised (estimated)</th><th>Unrealised (estimated)</th></tr></thead><tbody>${rows}</tbody></table>`;
+  <canvas id="pnl-chart" class="pnl-chart" width="860" height="220" role="img" aria-label="Per-token profit and loss chart: green bars are gains, red bars are losses, one bar for realised and one for unrealised P&L per token"></canvas>
+  <div class="scroll-box"><table class="tbl"><thead><tr><th>Token</th><th>Avg buy</th><th>First buy</th><th>Last sell</th><th>Quantity</th><th>Realised (estimated)</th><th>Unrealised (estimated)</th></tr></thead><tbody>${rows}</tbody></table></div>
+  ${ranked.length > 5 ? `<p><button class="btn btn-ghost" id="portfolio-pnl-toggle">${pf.showAllPnl ? 'Show top 5' : 'Show all tokens (' + ranked.length + ')'}</button></p>` : ''}`;
 }
 
 function renderPortfolio() {
@@ -1361,7 +1425,8 @@ function renderPortfolio() {
   const updated = pf.at ? new Date(pf.at).toLocaleTimeString('en-GB') : '—';
   const via = pf.rpcEndpoint ? ` · via ${esc(pf.rpcEndpoint)}` : '';
   const chg = pf.chg24h != null ? `<span class="${pf.chg24h >= 0 ? 'win' : 'lose'}">${pf.chg24h >= 0 ? '+' : ''}${pf.chg24h.toFixed(2)}% in 24h</span>` : '<span class="muted">24h change unavailable</span>';
-  const rows = pf.holdings.map((h) => {
+  const shownHoldings = pf.showAllHoldings ? pf.holdings : pf.holdings.slice(0, 10);
+  const rows = shownHoldings.map((h) => {
     const pct = total > 0 && h.valueUsd != null ? ((h.valueUsd / total) * 100).toFixed(1) + '%' : '—';
     const chgCell = h.chg24h != null ? `${h.chg24h >= 0 ? '+' : ''}${h.chg24h.toFixed(1)}%` : '—';
     return `<tr><td><strong>${esc(h.symbol)}</strong> <span class="muted">${esc(h.name)}</span><br>
@@ -1381,11 +1446,13 @@ function renderPortfolio() {
     <div class="stat"><span>24h change</span><strong>${chg}</strong></div>
     <div class="stat"><span>Tokens</span><strong>${pf.tokenCount}</strong></div>
     <div class="stat"><span>SOL vs tokens</span><strong>${solPct.toFixed(0)}% / ${tokPct.toFixed(0)}%</strong></div>
+    ${pf.pnl ? `<div class="stat"><span>P&amp;L total (estimated)</span><strong class="${(pf.pnl.realisedUsd + pf.pnl.unrealisedUsd) >= 0 ? 'win' : 'lose'}">${(pf.pnl.realisedUsd + pf.pnl.unrealisedUsd) >= 0 ? '+' : '−'}$${Math.abs(pf.pnl.realisedUsd + pf.pnl.unrealisedUsd).toFixed(2)}</strong></div>` : ''}
   </div>
   <div class="pf-layout">
     <div><h2>Allocation</h2>${portfolioRingHtml(pf.holdings)}</div>
     <div><h2>Largest holdings</h2>
-      <table class="tbl"><thead><tr><th>Token</th><th>Amount</th><th>Value</th><th>%</th><th>24h</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="scroll-box"><table class="tbl"><thead><tr><th>Token</th><th>Amount</th><th>Value</th><th>%</th><th>24h</th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${pf.holdings.length > 10 ? `<p><button class="btn btn-ghost" id="portfolio-holdings-toggle">${pf.showAllHoldings ? 'Show top 10' : 'Show all (' + pf.holdings.length + ')'}</button></p>` : ''}
       ${pf.unpriced ? `<p class="muted">${pf.unpriced} token(s) without a reliable price — balance shown, value excluded from the total.</p>` : ''}
     </div>
   </div>
@@ -2279,7 +2346,7 @@ function resetArena() {
 /* ------------------------------------------------------------------ */
 
 /** One poll of both large-trade sources. Rows are filtered by the
- *  engine's largeTrades() (min $1,000, deduped, newest first). */
+ *  engine's largeTrades() (min $100,000, deduped, newest first). */
 async function pollWhaleTape() {
   if (state.dash.whalePolling) return;
   state.dash.whalePolling = true;
@@ -2393,11 +2460,11 @@ function agentStats() {
   return {
     'squeeze-scout': `${c.ready} Ready now · ${c.coins} scanned`,
     'volume-spike': `${E.fmtCompact(c.vol24h)} traded in 24h`,
-    'whale-exit': `${c.whale.rows} large trades · ${c.whale.sells} sells`,
+    'whale-exit': `${c.whale.rows} $100K+ trades · ${c.whale.sells} sells`,
     'holder-flow': `${c.unknownHolders} of ${c.pools} pools need a holder check`,
     'liquidity-gate': `${c.liquid} of ${c.pools} pools pass $100K pooled`,
     'fresh-scout': `${c.pools} new pools seen`,
-    'smart-money': `${c.whale.buys} large buys · ${E.fmtCompact(c.whale.buyUsd)}`,
+    'smart-money': `${c.whale.buys} $100K+ buys · ${E.fmtCompact(c.whale.buyUsd)}`,
     'sizer': '$1 risked per trade · 1% of pot',
     'executor': `${c.placed} paper trades placed`,
     _arena: { on: arenaEntries().filter((e) => state.menu[e.key]).length, totalR: c.arenaR },
@@ -2536,7 +2603,7 @@ function checksDrawerHtml(agentId) {
     body = `<p><strong>${E.fmtCompact(c.vol24h)}</strong> traded across the scanned coins in 24h (stablecoins excluded).</p>
       <p class="muted">Feed: CoinGecko /coins/markets · used by the $10M liquidity guard and the spec's $50M filter.</p>`;
   } else if (agentId === 'whale-exit' || agentId === 'smart-money') {
-    body = `<p><strong>${c.whale.rows} large trades</strong> in the current window — ${c.whale.buys} buys (${E.fmtCompact(c.whale.buyUsd)}), ${c.whale.sells} sells.</p>
+    body = `<p><strong>${c.whale.rows} $100K+ trades</strong> in the current window — ${c.whale.buys} buys (${E.fmtCompact(c.whale.buyUsd)}), ${c.whale.sells} sells.</p>
       <p>${state.dash.whalePaused ? 'Feed paused — the last poll failed; showing the last real rows, nothing invented.' : 'Feed live — polled every 15s.'}${state.dash.whaleAt ? ' Last update ' + fmtTime(state.dash.whaleAt) + '.' : ''}</p>
       <p class="muted">Feed: CoinGecko + GeckoTerminal + public exchange tape — CoinGecko has no per-trade endpoint, so large trades come from Binance public trades and GeckoTerminal pool trades.</p>`;
   } else if (agentId === 'holder-flow') {
@@ -2689,7 +2756,7 @@ function dashboardHtml() {
     ? `<p class="muted">Connecting to CoinGecko + GeckoTerminal + public exchange tape…</p>`
     : state.dash.whalePaused
     ? `<p class="muted">Whale tape paused — last seen ${fmtTime(state.dash.whaleAt)}. The feed failed to refresh; showing the last real trades, no new rows invented.</p>`
-    : `<p class="muted">Live-ish: CoinGecko + GeckoTerminal + public exchange tape, polled every 15s. Only trades of $1,000+ are shown${whale.length ? '; last update ' + fmtTime(state.dash.whaleAt) : '; nothing large yet'}.</p>`;
+    : `<p class="muted">Live-ish: CoinGecko + GeckoTerminal + public exchange tape, polled every 15s. Only $100K+ trades are shown${whale.length ? '; last update ' + fmtTime(state.dash.whaleAt) : '; no $100K+ trades in this window yet'}.</p>`;
   return `
   ${regimeBannerHtml()}
   <section class="dash-hero" aria-label="Paper balance">
@@ -2731,9 +2798,9 @@ function dashboardHtml() {
   </div>
   <div class="dash-grid">
     <section class="feed-card" id="whale-tape" aria-label="Whale tape">
-      <h2>Whale tape — large trades <span class="muted">· $1,000+</span></h2>
+      <h2>Whale tape — $100K+ trades</h2>
       ${whaleStatus}
-      <div class="whale-list">${whaleRows || '<p class="muted">No large trades in the current window yet. Binance BTC/ETH/SOL public trades + the first Fresh Solana pool, polled every 15 seconds.</p>'}</div>
+      <div class="whale-list">${whaleRows || '<p class="muted">No $100K+ trades in this window yet — showing the last ones when they arrive. Binance BTC/ETH/SOL public trades + the first Fresh Solana pool, polled every 15 seconds.</p>'}</div>
       ${whaleMore}
     </section>
     <section class="feed-card" id="risk-panel" aria-label="Risk engine">
@@ -4285,7 +4352,7 @@ function render() {
   else if (hash === '#/strategies') app.innerHTML = renderStrategies();
   else if (hash === '#/how') app.innerHTML = renderHow();
   else if (hash === '#/proof') app.innerHTML = renderProof();
-  else { state.lastTab = 'portfolio'; app.innerHTML = renderPortfolio(); }
+  else { state.lastTab = 'portfolio'; app.innerHTML = renderPortfolio(); drawPnlChart(); }
   positionFilterIndicator();
   const search = $('#search');
   if (search) {
@@ -4320,11 +4387,13 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('click', async (e) => {
-  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn,#header-load-btn,#portfolio-load-btn,#portfolio-connect-btn,#portfolio-demo-btn,#portfolio-forget-btn,#portfolio-refresh-btn,#portfolio-use-connected-btn');
+  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn,#header-load-btn,#portfolio-load-btn,#portfolio-connect-btn,#portfolio-demo-btn,#portfolio-forget-btn,#portfolio-refresh-btn,#portfolio-use-connected-btn,#portfolio-holdings-toggle,#portfolio-pnl-toggle');
   if (!t) return;
   // v5: every clickable does something visible. A card body opens the
   // coin detail (the payoff bar is for scrubbing, not navigating);
   // the freshness line opens the per-feed panel; an Arena row drills down.
+  if (t.id === 'portfolio-holdings-toggle') { state.portfolio.showAllHoldings = !state.portfolio.showAllHoldings; render(); return; }
+  if (t.id === 'portfolio-pnl-toggle') { state.portfolio.showAllPnl = !state.portfolio.showAllPnl; render(); return; }
   if (t.hasAttribute('data-freshness')) { showFreshnessPanel(); return; }
   if (t.dataset.arenaDrill) { state.arenaDrill = state.arenaDrill === t.dataset.arenaDrill ? null : t.dataset.arenaDrill; render(); return; }
   if (t.dataset.coin && !e.target.closest('.payoff,button,a,input,select,.star')) { location.hash = '#/coin/' + encodeURIComponent(t.dataset.coin); return; }
@@ -4471,14 +4540,17 @@ async function init() {
   if (state.portfolio.address) loadPortfolio(state.portfolio.address, 'pasted');
   // Build order: squeezes first, then stocks in the background.
   // Fresh is snapshot-first; its live flag re-checks run on tab open.
+  // v8.5: the whale tape polls independently of the scan — it used to
+  // wait for runLiveScan() to finish (~40s+ of paced CoinGecko calls),
+  // so the tape sat on "Connecting…" for the whole scan.
+  pollWhaleTape();
+  setInterval(pollWhaleTape, CFG.whaleTape.pollMs);
   await runLiveScan();
   if (state.ai.enabled) arenaSignalCheck();
   runStockScan();
   setInterval(refreshPrices, CFG.scan.priceRefreshMs);
   // v8.3 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
   // and a 1-second session clock that updates in place, no re-render.
-  pollWhaleTape();
-  setInterval(pollWhaleTape, CFG.whaleTape.pollMs);
   setInterval(() => {
     const el = $('#dash-clock');
     if (el) el.textContent = fmtClock(nowMs() - state.dash.sessionStart);

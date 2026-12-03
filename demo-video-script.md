@@ -1,13 +1,6 @@
-# Demo video script — TailSqueeze v8.2 (≤ 3:00, one take per section)
+# Demo video script — TailSqueeze v8.4 (≤ 3:00, one take per section)
 
-**RE-RECORD (v8.2, Dec 3): the v7 video (2:55) opens on the old Squeezes home — v8 opens on the
-Portfolio tab, so the video must open there too. New first section (0:00–0:25) is the Portfolio
-tab: paste a wallet address (or tap "Try a demo wallet"), total value on top, allocation ring on
-the left, largest holdings on the right, and the estimated P&L underneath — say out loud that the
-P&L is an estimate from transaction history, never exact. The Squeezes dashboard moves to second
-(0:25–0:45). Everything after that follows the v7 script, shifted ~25s; keep the total ≤ 3:00 by
-trimming the three-tabs pass to a quick mention. The footer shows v8 — point at it once so what
-you're watching is checkable against the repo.**
+**RE-RECORD (v8.4, Dec 3): the v7 video (2:53) is now two versions behind — it opens on the old Squeezes home and shows no P&L. v8.4 opens on the Portfolio tab, so the video must open there too. New first section (0:00–0:30) is the Portfolio tab: paste a wallet address (or tap "Try a demo wallet"), total value on top, allocation ring on the left, largest holdings on the right, and the estimated P&L table underneath — point at the per-token columns (Avg buy / First buy / Last sell / Realised / Unrealised) and say out loud that the P&L is an estimate from transaction history, never exact. New Arena beat (1:25–1:55): prices refresh every 12 seconds and flash green on an up tick, red on a down tick — wait for one flash on camera — and the AI robot orb in the centre pulses as the Arena scans. The Squeezes dashboard moves to second (0:30–0:50). Everything after that follows the v7 script, shifted ~30s; keep the total ≤ 3:00 by trimming the three-tabs pass to a quick mention. The footer shows v8.4 — point at it once so what you're watching is checkable against the repo.**
 
 Record the live deployed app (not localhost) in a real browser, **dark
 obsidian theme (default)** — the dark terminal look is the point; the
@@ -110,7 +103,7 @@ the floating delta badge next to the pot.
 > The strategy with the most wins but losing money gets named as NOT
 > recommended. Never the other way round."
 
-Show: the Arena leaderboard (Expectancy + Max Drawdown columns, the
+Show: the AI robot orb in the centre of the Arena (pulsing rings, scan lines — wait for a price flash: green ▲ on an up tick, red ▼ on a down tick, prices refresh every 12 seconds), then the Arena leaderboard (Expectancy + Max Drawdown columns, the
 win-count recommendation callout), scroll to Strategies Live (one
 open row, one closed record, one paused strategy with its reason),
 then the Strategies page toggles.
