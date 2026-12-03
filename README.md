@@ -1,15 +1,16 @@
 # TailSqueeze — Long Tail hackathon (Trading track)
 
-**Quiet coins, before they move.** One dapp, three tabs, one Trading-track
+**Quiet coins, before they move.** One dapp, four tabs, one Trading-track
 submission. Built for the CoinGecko API × Superteam **Long Tail** hackathon
 (Solana), 1–15 Dec 2026. For a normal user: plain English, no jargon,
 paper trading only — no real money, ever, in this version.
 
-## The three tabs
+## The four tabs
 
 | Tab | What it does | Data |
 |---|---|---|
-| **Squeezes** (home) | Bollinger squeeze scanner on the 250 biggest coins + trending long-tail coins. 3 states only: **Coiling / Ready to move / Cooling off**. Each card: price, what usually happens next, entry, "if wrong you lose about $1", "if right you make about $2" on a $100 play pot. | CoinGecko `/coins/markets`, `/search/trending`, `/coins/{id}/ohlc` |
+| **Portfolio** (home) | Your wallet, read-only: paste any public Solana address (or connect Phantom) and see total value, allocation ring, largest holdings, and an **estimated** P&L from transaction history. Never moves money, never signs, never asks for a seed phrase. | Solana RPC `getBalance` + `getTokenAccountsByOwner` + `getSignaturesForAddress`, GeckoTerminal `token_price` |
+| **Squeezes** | Bollinger squeeze scanner on the 250 biggest coins + trending long-tail coins. 3 states only: **Coiling / Ready to move / Cooling off**. Each card: price, what usually happens next, entry, "if wrong you lose about $1", "if right you make about $2" on a $100 play pot. | CoinGecko `/coins/markets`, `/search/trending`, `/coins/{id}/ohlc` |
 | **Stocks** | Same squeeze engine, same cards, on tokenised US stocks that live on Solana (BackedFi xStocks: Tesla, Apple, Nvidia, SP500, Gold…). | CoinGecko `/coins/markets?category=xstocks-ecosystem`, `/coins/{id}/ohlc` |
 | **Fresh** | Brand-new Solana launches (GeckoTerminal new pools) + trending coins, with **3 safety flags up front**: Liquidity (pooled money), Top holders (top-10 share via Solana RPC), Volume (24h trading + volume/market-cap sanity). Flags are a smell test, never a fake Pass — a check that cannot run shows **Unknown**. | GeckoTerminal new pools + token, Solana RPC `getTokenLargestAccounts`, CoinGecko markets |
 
@@ -521,6 +522,22 @@ previous summary is now carried across). Verified locally: node tests
 (`TS_AUDIT_BASE=file://…`), new `tests/v6-smoke.py` 10/10 in real
 Chromium (stubbed transport). Full list in STATUS.md.
 
+## v8 — Dec 3: Portfolio tab is home (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
+
+Portfolio is the first tab now (Riz, Dec 3 19:12 PKT — its total value + ring + largest holdings is the
+video's first-launch impression); Squeezes is second. Paste any public Solana address (validated:
+base58, 32–44 chars, decodes to 32 bytes) or connect Phantom — "Use my connected wallet" loads it in
+one tap — or try the labelled sample portfolio. Holdings from the public Solana RPC (keyless),
+prices from GeckoTerminal `token_price` (30 mints/call, keyless), cached 5 min with a visible
+last-updated + Stale label. P&L is an **estimate** (average-cost over the last 200 transactions,
+SOL spent at today's SOL price, multi-hop swaps skipped not guessed, airdrops show "—" with the
+reason) and every P&L number on the page says so. Also in v8: Phantom-not-installed now shows an
+install message + link instead of failing silently, and Arena / My Pot prices refresh every 30s
+(was 60s) with a last-updated line + Stale label when a refresh fails. Squeezes scan, paper trades,
+Strategies gating, Arena pots and Proof numbers untouched. Verified locally: node tests 6/6,
+`tests/live-audit.py` 61/61, new `tests/v8-smoke.py` 31/31 in real Chromium (stubbed transport),
+full regression green. Full list in STATUS.md.
+
 ## v7 — Dec 3 modal fix + Strategies toggle fix (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
 
 Two bugs Riz reported from the live v6 site, both fixed in the one shared
@@ -563,8 +580,8 @@ modal / one shared toggle handler:
 ## Files
 
 ```
-index.html            shell + nav (5 core items + More drawer) + theme boot (obsidian default)
-app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v7 dashboard + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
+index.html            shell + nav (6 core items + More drawer) + theme boot (obsidian default)
+app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v8 dashboard + Portfolio tab + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
 squeeze.js            pure engine: Bollinger squeeze + freshFlags + largeTrades/funnel/whale stats + spec A–D (Keltner, VWAP, liquidity filter) + risk engine + confirmed-breakout/stop-floor/cooldown/BTC-filter/correlation/friction/arenaRecommend/biasVerdict (Node + browser)
 config.js             endpoints, thresholds, no secrets; agents, whale tape, high-winrate numbers, spec fees/slippage/risk, sound + whale max-visible
 styles.css            Dark obsidian (default) + light terminal toggle; compression meter, payoff bar, checks strip/drawer, bias panel, stagger, pot pill

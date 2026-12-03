@@ -1,4 +1,13 @@
-# Demo video script — TailSqueeze v7 (≤ 3:00, one take per section)
+# Demo video script — TailSqueeze v8 (≤ 3:00, one take per section)
+
+**RE-RECORD (v8, Dec 3): the v7 video (2:55) opens on the old Squeezes home — v8 opens on the
+Portfolio tab, so the video must open there too. New first section (0:00–0:25) is the Portfolio
+tab: paste a wallet address (or tap "Try a demo wallet"), total value on top, allocation ring on
+the left, largest holdings on the right, and the estimated P&L underneath — say out loud that the
+P&L is an estimate from transaction history, never exact. The Squeezes dashboard moves to second
+(0:25–0:45). Everything after that follows the v7 script, shifted ~25s; keep the total ≤ 3:00 by
+trimming the three-tabs pass to a quick mention. The footer shows v8 — point at it once so what
+you're watching is checkable against the repo.**
 
 Record the live deployed app (not localhost) in a real browser, **dark
 obsidian theme (default)** — the dark terminal look is the point; the

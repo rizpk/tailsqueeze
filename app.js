@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v7'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -44,7 +44,7 @@ const state = {
   stocksScan: { running: false, done: 0, total: 0, error: '', started: false },
   fresh: { coins: [], pools: [] }, // Tab 3 (snapshot flags + live re-checks)
   freshLiveStarted: false,
-  lastTab: 'squeezes',     // 'squeezes' | 'stocks' | 'fresh' (back-link context)
+  lastTab: 'portfolio', // 'portfolio' | 'squeezes' | 'stocks' | 'fresh' (back-link context)
   filter: 'all',
   query: '',
   paper: { pot: CFG.paper.potStartUsd, open: [], closed: [] },
@@ -57,7 +57,7 @@ const state = {
   menu: {},               // arena entry key -> on/off (Strategies menu)
   jupiter: {},             // coinId -> { mint, quote, at, error }
   coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
-  // v7 dashboard — live, labelled feeds. Whale tape rows are REAL trades
+  // v8 dashboard — live, labelled feeds. Whale tape rows are REAL trades
   // from CoinGecko + GeckoTerminal + public exchange tape only; an empty or failed feed shows
   // "paused", never a fabricated row.
   dash: {
@@ -77,6 +77,21 @@ const state = {
     error: '',
   },
   arenaSort: storeGet('ts_arena_sort', 'totalR'), // 'totalR' | 'expectancy'
+  // v8 — Portfolio tab (home). Read-only: a pasted public address or
+  // the connected Phantom address; never a seed phrase or private key.
+  // The address is stored in this browser only (ts_portfolio_addr).
+  portfolio: {
+    address: storeGet('ts_portfolio_addr', null),
+    source: null, // 'pasted' | 'phantom' | 'sample'
+    demo: false, // sample portfolio — clearly labelled demo data
+    holdings: [], // [{ mint, symbol, name, amount, price, valueUsd, chg24h, priced }]
+    totalUsd: null, solUsd: 0, tokenCount: 0, unpriced: 0,
+    chg24h: null, at: 0, freshness: 'none', // 'live' | 'cached' | 'stale' | 'none'
+    error: '', loading: false, pnl: null, pnlProgress: '',
+  },
+  portfolioDraft: '', // text typed into a paste box (survives re-renders)
+  arenaRefresh: { at: 0, ok: true, stale: false }, // v8: 30s price poll freshness
+  walletError: '', // inline Phantom error (e.g. not installed) shown in the header
   // Dec 3 bug fixes: BTC 24h move (trend filter), post-stop cooldowns
   // (coinId -> ms timestamp, 3h after a stop-out), and the drawer state
   // for the 9-checks strip.
@@ -389,7 +404,7 @@ async function cgFetch(path, { retries = 2 } = {}) {
 
 /* v6: one displayed price everywhere — the markets-row price
  *  (meta.current_price), which the ticker strip also uses and the
- *  60s price poll keeps fresh. The analysis price is the 4h candle
+ *  30s price poll keeps fresh. The analysis price is the 4h candle
  *  close at scan time; showing it on cards while the strip showed
  *  the live price gave two different BTC prices at once (audit:
  *  strip $59,698 vs cards $59,747). Entry/stop/target still come
@@ -627,6 +642,7 @@ async function connectWallet() {
       await adapter.connect();
       const address = adapter.publicKey.toBase58();
       state.wallet = { address, source: 'adapter' };
+      state.walletError = '';
       onWalletChanged();
       return { ok: true, source: 'adapter' };
     }
@@ -639,11 +655,19 @@ async function connectWallet() {
       const resp = await provider.connect();
       const address = resp.publicKey.toString();
       state.wallet = { address, source: 'phantom' };
+      state.walletError = '';
       onWalletChanged();
       return { ok: true, source: 'phantom' };
     }
   } catch (err) {
     return { ok: false, error: 'Phantom connect was rejected or failed: ' + err.message };
+  }
+  // v8: when Phantom is not installed at all, say so plainly with an
+  // install link instead of failing silently — the header shows the
+  // same message inline, with the link.
+  if (!window.solana) {
+    state.walletError = 'Phantom not installed — <a href="https://phantom.com/download" target="_blank" rel="noopener">install it here</a>';
+    return { ok: false, error: 'Phantom not installed — install it here: https://phantom.com/download' };
   }
   return { ok: false, error: 'No Phantom wallet found in this browser. Install Phantom, or use demo mode below.' };
 }
@@ -671,6 +695,510 @@ function onWalletChanged() {
   loadPaper();
   render();
 }
+
+/* ------------------------------------------------------------------ */
+/* v8 — Portfolio tab (home). Read-only wallet tracker.                */
+/* A pasted public address or the connected Phantom address loads     */
+/* holdings from the public Solana RPC (keyless) and prices them      */
+/* with GeckoTerminal token_price (30 mints/call, keyless). No key,    */
+/* no signing, no money movement, no seed phrase — ever. The address  */
+/* lives in this browser only. P&L is an ESTIMATE (see estimatePnl)   */
+/* and every P&L number on the page says so.                           */
+/* ------------------------------------------------------------------ */
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function base58Decode(str) {
+  // Returns a Uint8Array, or null when the string is not base58.
+  const bytes = [0];
+  for (const ch of str) {
+    const v = B58_ALPHABET.indexOf(ch);
+    if (v < 0) return null;
+    let carry = v;
+    for (let i = 0; i < bytes.length; i++) {
+      carry += bytes[i] * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) { bytes.push(carry & 0xff); carry >>= 8; }
+  }
+  let leading = 0;
+  for (const ch of str) { if (ch === '1') leading++; else break; }
+  const out = new Uint8Array(leading + bytes.length);
+  for (let i = 0; i < bytes.length; i++) out[leading + i] = bytes[bytes.length - 1 - i];
+  return out;
+}
+/** A Solana address is base58, 32–44 chars, decoding to 32 bytes. */
+function validateSolanaAddress(addr) {
+  const a = String(addr == null ? '' : addr).trim();
+  if (!a) return { ok: false, error: 'Paste a Solana wallet address first.' };
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)) {
+    return { ok: false, error: 'That does not look like a Solana address — it should be 32–44 characters of letters and numbers (no 0, O, I or l). Check it and paste it again.' };
+  }
+  const bytes = base58Decode(a);
+  if (!bytes || bytes.length !== 32) {
+    return { ok: false, error: 'That address does not decode to a 32-byte Solana public key. Check it and paste it again.' };
+  }
+  return { ok: true, address: a };
+}
+
+async function solanaRpcCall(method, params) {
+  const res = await fetch(CFG.solanaRpc, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  if (res.status === 429) throw new Error('Solana public RPC is rate-limiting (429) — try again in a minute.');
+  if (!res.ok) throw new Error('Solana RPC error ' + res.status);
+  const d = await res.json();
+  if (d.error) throw new Error('Solana RPC: ' + (d.error.message || 'unknown error'));
+  return d.result;
+}
+
+/** GeckoTerminal token_price, batched 30 mints per call. Returns
+ *  { mint: priceUsd }. A mint with no pool simply has no entry. */
+async function geckoTokenPrices(mints) {
+  const out = {};
+  for (let i = 0; i < mints.length; i += 30) {
+    const chunk = mints.slice(i, i + 30);
+    try {
+      const res = await fetch(CFG.portfolio.geckoTokenPrice + '/' + chunk.join(','));
+      if (!res.ok) continue;
+      const d = await res.json();
+      const prices = (d.data && d.data.attributes && d.data.attributes.token_prices) || {};
+      for (const [mint, price] of Object.entries(prices)) {
+        const v = parseFloat(price);
+        if (Number.isFinite(v)) out[mint] = v;
+      }
+    } catch (_) { /* a failed batch leaves those mints unpriced */ }
+  }
+  return out;
+}
+
+/** GeckoTerminal token info: name, symbol, 24h change. Null on failure. */
+async function geckoTokenInfo(mint) {
+  try {
+    const res = await fetch(CFG.portfolio.geckoTokenInfo + '/' + mint);
+    if (!res.ok) return null;
+    const d = await res.json();
+    const a = (d.data && d.data.attributes) || {};
+    return {
+      name: a.name || null,
+      symbol: (a.symbol || '').toUpperCase() || null,
+      chg24h: a.price_change_percentage ? parseFloat(a.price_change_percentage.h24) : null,
+    };
+  } catch (_) { return null; }
+}
+
+function portfolioCacheKey(address) { return 'ts_portfolio_' + address; }
+
+function applyPortfolioData(data, freshness) {
+  const pf = state.portfolio;
+  pf.holdings = data.holdings;
+  pf.totalUsd = data.totalUsd;
+  pf.solUsd = data.solUsd;
+  pf.tokenCount = data.tokenCount;
+  pf.unpriced = data.unpriced;
+  pf.chg24h = data.chg24h;
+  pf.at = data.at;
+  pf.freshness = freshness;
+}
+
+async function loadPortfolio(address, source) {
+  const pf = state.portfolio;
+  pf.address = address;
+  pf.source = source || 'pasted';
+  pf.demo = false;
+  pf.error = '';
+  pf.pnl = null;
+  pf.pnlProgress = '';
+  pf.loading = true;
+  pf.holdings = [];
+  pf.totalUsd = null;
+  storeSet('ts_portfolio_addr', address);
+  render();
+  // Cached portfolio first (5 min): the page is never an empty spinner
+  // while the RPC answers, and a rate-limit still shows last good data.
+  const cached = storeGet(portfolioCacheKey(address), null);
+  if (cached && cached.at && nowMs() - cached.at < CFG.portfolio.priceCacheTtlMs) {
+    applyPortfolioData(cached, 'cached');
+    pf.loading = false;
+    render();
+  }
+  try {
+    const data = await fetchPortfolioLive(address);
+    applyPortfolioData(data, 'live');
+    pf.error = '';
+    storeSet(portfolioCacheKey(address), data);
+  } catch (err) {
+    if (!pf.holdings.length) {
+      pf.error = err.message || 'Could not load this wallet right now.';
+      pf.freshness = 'none';
+    } else {
+      // Live refresh failed but cached data is on screen — say so.
+      pf.freshness = 'stale';
+      pf.error = err.message || 'Live refresh failed — showing cached data.';
+    }
+  }
+  pf.loading = false;
+  render();
+  if (pf.holdings.length && !pf.demo) {
+    estimatePnl(address, pf.holdings).then((pnl) => {
+      if (state.portfolio.address !== address) return; // user moved on
+      state.portfolio.pnl = pnl;
+      state.portfolio.pnlProgress = '';
+      render();
+    }).catch(() => {
+      // P&L is a bonus: holdings stay up, P&L shows its own error.
+      if (state.portfolio.address === address) {
+        state.portfolio.pnl = { error: 'Could not read transaction history — P&L unavailable right now.' };
+        state.portfolio.pnlProgress = '';
+        render();
+      }
+    });
+  }
+}
+
+async function fetchPortfolioLive(address) {
+  const solMint = CFG.jupiter.solMint;
+  const [balance, tokenAccounts] = await Promise.all([
+    solanaRpcCall('getBalance', [address]),
+    solanaRpcCall('getTokenAccountsByOwner', [address, { programId: CFG.portfolio.tokenProgram }, { encoding: 'jsonParsed' }]),
+  ]);
+  const solAmount = (balance && balance.value != null ? balance.value : 0) / 1e9;
+  const tokens = [];
+  for (const acc of (tokenAccounts && tokenAccounts.value) || []) {
+    const info = acc.account && acc.account.data && acc.account.data.parsed && acc.account.data.parsed.info;
+    if (!info || !info.mint) continue;
+    const amt = info.tokenAmount && info.tokenAmount.uiAmount != null ? info.tokenAmount.uiAmount : 0;
+    if (!amt) continue; // empty dust accounts carry no value
+    tokens.push({ mint: info.mint, amount: amt });
+  }
+  const mints = [solMint, ...tokens.map((t) => t.mint)];
+  const prices = await geckoTokenPrices(mints);
+  if (prices[solMint] == null) {
+    // Fallback: CoinGecko simple/price for SOL only.
+    try {
+      const cg = await cgFetch('/simple/price?ids=solana&vs_currencies=usd&include_24hr_change=true');
+      if (cg && cg.solana && cg.solana.usd != null) prices[solMint] = cg.solana.usd;
+    } catch (_) { /* SOL stays unpriced */ }
+  }
+  const solPrice = prices[solMint] != null ? prices[solMint] : null;
+  // Names, symbols and 24h change for the 8 largest holdings by value.
+  const byValue = [...tokens].sort((a, b) => ((prices[b.mint] || 0) * b.amount) - ((prices[a.mint] || 0) * a.amount));
+  const infoByMint = {};
+  for (const t of byValue.slice(0, 8)) {
+    if (CFG.portfolio.knownTokens[t.mint]) continue;
+    const info = await geckoTokenInfo(t.mint);
+    if (info) infoByMint[t.mint] = info;
+  }
+  const holdings = [];
+  const solValue = solPrice != null ? solAmount * solPrice : 0;
+  holdings.push({
+    mint: solMint, symbol: 'SOL', name: 'Solana', amount: solAmount,
+    price: solPrice, valueUsd: solPrice != null ? solValue : null,
+    chg24h: (infoByMint[solMint] || {}).chg24h ?? null, priced: solPrice != null,
+  });
+  for (const t of tokens) {
+    const known = CFG.portfolio.knownTokens[t.mint];
+    const info = infoByMint[t.mint];
+    const price = prices[t.mint] != null ? prices[t.mint] : null;
+    holdings.push({
+      mint: t.mint,
+      symbol: known ? known.symbol : (info && info.symbol) || (t.mint.slice(0, 4) + '…' + t.mint.slice(-4)),
+      name: known ? known.name : (info && info.name) || 'Unknown token',
+      amount: t.amount, price,
+      valueUsd: price != null ? t.amount * price : null,
+      chg24h: info ? info.chg24h : null,
+      priced: price != null,
+    });
+  }
+  holdings.sort((a, b) => (b.valueUsd || 0) - (a.valueUsd || 0));
+  let totalUsd = 0, unpriced = 0, chgNum = 0, chgDen = 0;
+  for (const h of holdings) {
+    if (h.valueUsd != null) {
+      totalUsd += h.valueUsd;
+      if (h.chg24h != null) { chgNum += h.valueUsd * h.chg24h; chgDen += h.valueUsd; }
+    } else unpriced++;
+  }
+  return {
+    holdings, totalUsd, solUsd: solPrice != null ? solValue : 0,
+    tokenCount: tokens.length, unpriced,
+    chg24h: chgDen > 0 ? chgNum / chgDen : null, at: nowMs(),
+  };
+}
+
+/** Estimated P&L from transaction history — average-cost basis.
+ *  Walks the last N signatures (CFG.portfolio.pnlMaxSignatures) and
+ *  parses each transaction's balance changes: a token in with SOL or
+ *  a stablecoin out is a buy (cost = what left the wallet); a token
+ *  out with SOL/stablecoin in is a sell (proceeds = what arrived).
+ *  SOL spent is valued at TODAY's SOL price — history prices are not
+ *  fetched — so this is a rough estimate, never exact, never tax
+ *  advice. Multi-token swaps in one transaction are skipped, not
+ *  guessed; tokens that arrived free (airdrops, transfers-in) have
+ *  no cost basis and show "—". Failed transactions are skipped. */
+async function estimatePnl(address, holdings, solPriceNow) {
+  const solMint = CFG.jupiter.solMint;
+  const solPrice = solPriceNow != null ? solPriceNow : (holdings.find((h) => h.mint === solMint) || {}).price;
+  const STABLES = new Set([CFG.jupiter.usdcMint, 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB']);
+  const sigs = await solanaRpcCall('getSignaturesForAddress', [address, { limit: CFG.portfolio.pnlMaxSignatures }]);
+  if (!Array.isArray(sigs)) throw new Error('Unexpected transaction-history response from the Solana RPC.');
+  const scanned = sigs.length;
+  const pos = new Map(); // mint -> { bought, costUsd, realisedUsd, noBasisIn, noBasisOut, skipped }
+  const posFor = (mint) => {
+    if (!pos.has(mint)) pos.set(mint, { bought: 0, costUsd: 0, realisedUsd: 0, noBasisIn: 0, noBasisOut: 0, skipped: false });
+    return pos.get(mint);
+  };
+  let skippedMulti = 0;
+  for (let i = 0; i < sigs.length; i++) {
+    const sig = sigs[i].signature;
+    state.portfolio.pnlProgress = `Reading transactions ${i + 1}/${scanned}…`;
+    if (i % 10 === 9) render();
+    let tx;
+    try {
+      tx = await solanaRpcCall('getTransaction', [sig, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
+    } catch (_) { continue; }
+    if (!tx || !tx.meta || tx.meta.err) continue; // failed tx: not a trade
+    const keys = (tx.transaction.message.accountKeys || []).map((k) => (typeof k === 'string' ? k : k.pubkey));
+    const wi = keys.indexOf(address);
+    if (wi < 0) continue;
+    const solDelta = ((tx.meta.postBalances[wi] || 0) - (tx.meta.preBalances[wi] || 0)) / 1e9;
+    const pre = {}, post = {};
+    for (const b of (tx.meta.preTokenBalances || [])) {
+      if (b.owner === address) pre[b.mint] = (pre[b.mint] || 0) + (b.uiTokenAmount.uiAmount || 0);
+    }
+    for (const b of (tx.meta.postTokenBalances || [])) {
+      if (b.owner === address) post[b.mint] = (post[b.mint] || 0) + (b.uiTokenAmount.uiAmount || 0);
+    }
+    const deltas = [...new Set([...Object.keys(pre), ...Object.keys(post)])]
+      .map((m) => ({ mint: m, delta: (post[m] || 0) - (pre[m] || 0) }))
+      .filter((d) => Math.abs(d.delta) > 0);
+    if (!deltas.length) continue;
+    const stableDelta = deltas.filter((d) => STABLES.has(d.mint)).reduce((s, d) => s + d.delta, 0);
+    const tradeDeltas = deltas.filter((d) => !STABLES.has(d.mint));
+    if (tradeDeltas.length !== 1) {
+      // Multi-hop / multi-token transaction: skip it rather than guess.
+      skippedMulti += tradeDeltas.length;
+      for (const d of tradeDeltas) posFor(d.mint).skipped = true;
+      continue;
+    }
+    const d = tradeDeltas[0];
+    const p = posFor(d.mint);
+    const solOut = solDelta < 0 ? -solDelta : 0;
+    const solIn = solDelta > 0 ? solDelta : 0;
+    const stableOut = stableDelta < 0 ? -stableDelta : 0;
+    const stableIn = stableDelta > 0 ? stableDelta : 0;
+    if (d.delta > 0) {
+      const cost = solOut * (solPrice || 0) + stableOut;
+      if (cost > 0) { p.bought += d.delta; p.costUsd += cost; }
+      else p.noBasisIn += d.delta; // arrived free — no cost basis
+    } else {
+      const amt = -d.delta;
+      const proceeds = solIn * (solPrice || 0) + stableIn;
+      if (proceeds > 0 && p.bought > 0) {
+        const avg = p.costUsd / p.bought;
+        const take = Math.min(amt, p.bought);
+        p.realisedUsd += (proceeds * (take / amt)) - avg * take;
+        p.bought -= take;
+        p.costUsd -= avg * take;
+      } else if (proceeds > 0) {
+        p.noBasisOut = (p.noBasisOut || 0) + amt; // sold with no known basis
+      }
+      // Transfer-out with no proceeds: ignored for P&L.
+    }
+  }
+  state.portfolio.pnlProgress = '';
+  let realisedUsd = 0, unrealisedUsd = 0;
+  const perToken = holdings.map((h) => {
+    if (h.mint === solMint) return { ...h, realisedUsd: null, unrealisedUsd: null, reason: 'SOL is the cash leg — P&L is tracked per token' };
+    const p = pos.get(h.mint);
+    if (!p) return { ...h, realisedUsd: null, unrealisedUsd: null, reason: 'No trades in the scanned window' };
+    const avg = p.bought > 0 ? p.costUsd / p.bought : null;
+    let unrealised = null, reason = null;
+    if (avg != null && h.price != null) unrealised = (h.price - avg) * h.amount;
+    else if (p.noBasisIn > 0 || p.skipped) reason = p.skipped ? 'Multi-hop swaps in this window — skipped, not guessed' : 'Received, not bought — no cost basis';
+    else if (avg == null) reason = 'No buys in the scanned window';
+    if (p.realisedUsd) realisedUsd += p.realisedUsd;
+    if (unrealised != null) unrealisedUsd += unrealised;
+    return { ...h, realisedUsd: p.realisedUsd || null, unrealisedUsd: unrealised, reason };
+  });
+  return {
+    window: CFG.portfolio.pnlMaxSignatures, scanned,
+    realisedUsd, unrealisedUsd, perToken, skippedMulti,
+    method: 'average-cost',
+  };
+}
+
+/** Sample portfolio for "Try a demo wallet": fixed demo figures,
+ *  labelled sample on the page — never presented as a real wallet. */
+function loadSamplePortfolio() {
+  const pf = state.portfolio;
+  pf.address = null;
+  pf.source = 'sample';
+  pf.demo = true;
+  pf.error = '';
+  pf.pnl = null;
+  pf.pnlProgress = '';
+  pf.loading = false;
+  const holdings = [
+    { mint: CFG.jupiter.solMint, symbol: 'SOL', name: 'Solana', amount: 2.5, price: 72.62, valueUsd: 181.55, chg24h: -1.2, priced: true },
+    { mint: CFG.jupiter.usdcMint, symbol: 'USDC', name: 'USD Coin', amount: 100, price: 1, valueUsd: 100, chg24h: 0, priced: true },
+    { mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPBw', symbol: 'BONK', name: 'Bonk', amount: 500000, price: 0.00002, valueUsd: 10, chg24h: 3.4, priced: true },
+  ];
+  applyPortfolioData({
+    holdings, totalUsd: 291.55, solUsd: 181.55, tokenCount: 2, unpriced: 0,
+    chg24h: -0.63, at: nowMs(),
+  }, 'live');
+  render();
+}
+
+function forgetPortfolio() {
+  state.portfolio = {
+    address: null, source: null, demo: false, holdings: [], totalUsd: null,
+    solUsd: 0, tokenCount: 0, unpriced: 0, chg24h: null, at: 0,
+    freshness: 'none', error: '', loading: false, pnl: null, pnlProgress: '',
+  };
+  state.portfolioDraft = '';
+  try { localStorage.removeItem('ts_portfolio_addr'); } catch (_) { /* private mode */ }
+  render();
+}
+
+/* ---- Portfolio rendering ---- */
+function portfolioPasteHtml() {
+  const connected = state.wallet && state.wallet.source !== 'demo' ? state.wallet.address : null;
+  return `
+  <div class="pf-paste">
+    <label for="portfolio-paste-input">Paste a Solana wallet address</label>
+    <div class="pf-paste-row">
+      <input id="portfolio-paste-input" type="text" inputmode="text" autocomplete="off" spellcheck="false"
+        placeholder="e.g. 7xKX…9f3a" value="${esc(state.portfolioDraft)}">
+      <button class="btn btn-primary" id="portfolio-load-btn">Load portfolio</button>
+    </div>
+    <div class="pf-actions">
+      <button class="btn btn-ghost" id="portfolio-connect-btn">Connect Phantom</button>
+      ${connected ? `<button class="btn btn-ghost" id="portfolio-use-connected-btn">Use my connected wallet (${esc(truncAddr(connected))})</button>` : ''}
+      <button class="btn btn-ghost" id="portfolio-demo-btn">Try a demo wallet</button>
+    </div>
+    <p class="muted">Read-only. We never ask for your seed phrase or private key — anyone can look up any
+    public address on Solscan. The address is stored in this browser only, and only sent to the public
+    Solana RPC and GeckoTerminal to fetch that address's public data.</p>
+  </div>`;
+}
+
+function portfolioRingHtml(holdings) {
+  const colors = ['#2DD4BF', '#F59E0B', '#60A5FA', '#F87171', '#A78BFA', '#34D399', '#FBBF24', '#94A3B8'];
+  const priced = holdings.filter((h) => h.valueUsd != null && h.valueUsd > 0);
+  const total = priced.reduce((s, h) => s + h.valueUsd, 0);
+  if (!total) return '<div class="pf-ring-empty">No priced holdings yet.</div>';
+  const top = priced.slice(0, 7);
+  const otherValue = priced.slice(7).reduce((s, h) => s + h.valueUsd, 0);
+  const slices = top.map((h, i) => ({ label: h.symbol, value: h.valueUsd, color: colors[i % colors.length] }));
+  if (otherValue > 0) slices.push({ label: 'Other', value: otherValue, color: colors[7] });
+  let acc = 0;
+  const stops = slices.map((s) => {
+    const from = (acc / total) * 360;
+    acc += s.value;
+    const to = (acc / total) * 360;
+    return `${s.color} ${from.toFixed(1)}deg ${to.toFixed(1)}deg`;
+  }).join(', ');
+  const legend = slices.map((s) => `<li><span class="pf-dot" style="background:${s.color}"></span>${esc(s.label)} — ${((s.value / total) * 100).toFixed(1)}%</li>`).join('');
+  return `<div class="pf-ring-wrap">
+    <div class="pf-ring" style="background: conic-gradient(${stops})" role="img" aria-label="Portfolio allocation: ${esc(slices.map((s) => s.label + ' ' + ((s.value / total) * 100).toFixed(0) + '%').join(', '))}">
+      <div class="pf-ring-hole"><span>${slices.length} assets</span></div>
+    </div>
+    <ul class="pf-legend">${legend}</ul>
+  </div>`;
+}
+
+function portfolioPnlHtml() {
+  const pf = state.portfolio;
+  if (pf.demo) {
+    return `<h2>Wallet performance — estimated P&amp;L</h2>
+    <p class="muted">Not available for the sample portfolio — it has no transaction history. Paste your own address to see your estimated P&amp;L.</p>`;
+  }
+  if (pf.pnlProgress) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">${esc(pf.pnlProgress)}</p>`;
+  const pnl = pf.pnl;
+  if (!pnl) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">Reading transaction history…</p>`;
+  if (pnl.error) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">${esc(pnl.error)}</p>`;
+  const fmtSigned = (v) => (v == null ? '—' : (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2));
+  const rows = pnl.perToken.map((t) => {
+    const realised = t.realisedUsd != null ? fmtSigned(t.realisedUsd) : '—';
+    const unrealised = t.unrealisedUsd != null ? fmtSigned(t.unrealisedUsd) : '—';
+    const note = t.reason ? `<br><span class="muted">${esc(t.reason)}</span>` : '';
+    return `<tr><td><strong>${esc(t.symbol)}</strong> <span class="muted">${esc(t.name)}</span>${note}</td>
+      <td>${realised}</td><td>${unrealised}</td></tr>`;
+  }).join('');
+  return `<h2>Wallet performance — estimated P&amp;L</h2>
+  <p><strong>Estimated</strong> — average-cost basis, last ${pnl.window} transactions scanned (${pnl.scanned} found).
+  SOL spent is valued at today's SOL price, not the price on the day — multi-hop swaps and airdrops may be
+  mis-priced. This is a rough estimate, not exact and not tax-accurate.${pnl.skippedMulti ? ` ${pnl.skippedMulti} multi-token swap leg(s) skipped, not guessed.` : ''}</p>
+  <div class="stats">
+    <div class="stat"><span>Realised (estimated)</span><strong>${fmtSigned(pnl.realisedUsd)}</strong></div>
+    <div class="stat"><span>Unrealised (estimated)</span><strong>${fmtSigned(pnl.unrealisedUsd)}</strong></div>
+    <div class="stat"><span>Transactions scanned</span><strong>${pnl.scanned} / ${pnl.window}</strong></div>
+  </div>
+  <table class="tbl"><thead><tr><th>Token</th><th>Realised (estimated)</th><th>Unrealised (estimated)</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderPortfolio() {
+  const pf = state.portfolio;
+  const title = `<h1>Portfolio — your wallet, read-only</h1>
+  <p class="lede">Paste any public Solana address and see the whole wallet: total value, allocation,
+  largest holdings, and an estimated profit/loss from its transaction history. Nothing here moves money,
+  signs anything, or asks for a seed phrase — this tab only reads public blockchain data.</p>`;
+  if (!pf.address && !pf.demo) {
+    return `${title}${pf.error ? `<p class="pf-error">${esc(pf.error)}</p>` : ''}${portfolioPasteHtml()}
+    <p class="muted">No wallet loaded yet. Your Squeezes are one tap away — <a href="#/squeezes">Squeezes</a>.</p>`;
+  }
+  if (pf.loading && !pf.holdings.length) {
+    return `${title}<p class="muted">Loading wallet… reading balances from the public Solana RPC.</p>`;
+  }
+  if (pf.error && !pf.holdings.length) {
+    return `${title}<p class="pf-error">${esc(pf.error)}</p>${portfolioPasteHtml()}`;
+  }
+  const total = pf.totalUsd != null ? pf.totalUsd : 0;
+  const solPct = total > 0 ? (pf.solUsd / total) * 100 : 0;
+  const tokPct = 100 - solPct;
+  const freshLabel = pf.freshness === 'live' ? '<span class="badge badge-live">Live</span>'
+    : pf.freshness === 'cached' ? '<span class="badge badge-cached">Cached</span>'
+    : pf.freshness === 'stale' ? '<span class="badge badge-stale">Stale — last refresh failed, showing last good data</span>'
+    : '';
+  const updated = pf.at ? new Date(pf.at).toLocaleTimeString('en-GB') : '—';
+  const chg = pf.chg24h != null ? `<span class="${pf.chg24h >= 0 ? 'win' : 'lose'}">${pf.chg24h >= 0 ? '+' : ''}${pf.chg24h.toFixed(2)}% in 24h</span>` : '<span class="muted">24h change unavailable</span>';
+  const rows = pf.holdings.map((h) => {
+    const pct = total > 0 && h.valueUsd != null ? ((h.valueUsd / total) * 100).toFixed(1) + '%' : '—';
+    const chgCell = h.chg24h != null ? `${h.chg24h >= 0 ? '+' : ''}${h.chg24h.toFixed(1)}%` : '—';
+    return `<tr><td><strong>${esc(h.symbol)}</strong> <span class="muted">${esc(h.name)}</span><br>
+      <a href="https://solscan.io/token/${esc(h.mint)}" target="_blank" rel="noopener" class="muted">Solscan ↗</a></td>
+      <td>${h.amount.toLocaleString('en-US', { maximumFractionDigits: 4 })}</td>
+      <td>${h.valueUsd != null ? '$' + h.valueUsd.toLocaleString('en-US', { maximumFractionDigits: 2 }) : '— <span class="muted">(no reliable price)</span>'}</td>
+      <td>${pct}</td><td>${chgCell}</td></tr>`;
+  }).join('');
+  return `${title}
+  ${pf.demo ? '<p><span class="badge badge-snap">Sample portfolio — demo data, not a real wallet</span></p>' : ''}
+  <p class="muted">Wallet: <strong>${pf.demo ? 'Sample demo wallet' : esc(truncAddr(pf.address))}</strong>
+    ${pf.demo ? '' : `· <a href="https://solscan.io/account/${esc(pf.address)}" target="_blank" rel="noopener">Verify on Solscan ↗</a>`}
+    · ${freshLabel} Last updated: ${updated}</p>
+  ${pf.error ? `<p class="pf-error">${esc(pf.error)}</p>` : ''}
+  <div class="stats">
+    <div class="stat"><span>Total value</span><strong>$${total.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></div>
+    <div class="stat"><span>24h change</span><strong>${chg}</strong></div>
+    <div class="stat"><span>Tokens</span><strong>${pf.tokenCount}</strong></div>
+    <div class="stat"><span>SOL vs tokens</span><strong>${solPct.toFixed(0)}% / ${tokPct.toFixed(0)}%</strong></div>
+  </div>
+  <div class="pf-layout">
+    <div><h2>Allocation</h2>${portfolioRingHtml(pf.holdings)}</div>
+    <div><h2>Largest holdings</h2>
+      <table class="tbl"><thead><tr><th>Token</th><th>Amount</th><th>Value</th><th>%</th><th>24h</th></tr></thead><tbody>${rows}</tbody></table>
+      ${pf.unpriced ? `<p class="muted">${pf.unpriced} token(s) without a reliable price — balance shown, value excluded from the total.</p>` : ''}
+    </div>
+  </div>
+  ${portfolioPnlHtml()}
+  <p><button class="btn btn-ghost" id="portfolio-refresh-btn">Refresh</button>
+  <button class="btn btn-ghost" id="portfolio-forget-btn">Forget this wallet</button>
+  <a class="btn btn-ghost" href="#/squeezes">Go to Squeezes →</a></p>
+  ${portfolioPasteHtml()}`;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* scan: universe -> OHLC -> squeeze analysis                          */
@@ -978,8 +1506,25 @@ async function refreshPrices() {
     evaluatePaperTrades();
     evaluateArenaTrades();
     if (state.ai.enabled) arenaSignalCheck();
+    // v8: the Arena / pot "Now" numbers are only as fresh as this poll.
+    state.arenaRefresh = { at: nowMs(), ok: true, stale: false };
     render();
-  } catch (_) { /* silent: next refresh retries */ }
+  } catch (_) {
+    // v8: a failed refresh never silently freezes the numbers — the
+    // Arena says Stale with the last good time. Next refresh retries.
+    state.arenaRefresh = { at: state.arenaRefresh.at, ok: false, stale: true };
+    if (location.hash === '#/arena' || location.hash === '#/trades') render();
+  }
+}
+
+/** v8: one freshness line for the Arena and My Pot "Now" numbers —
+ *  when the 30s price poll last succeeded, and a Stale label when it
+ *  last failed. Never shows a frozen price as live. */
+function arenaFreshnessHtml() {
+  const r = state.arenaRefresh;
+  if (!r.at) return `<p class="muted" data-arena-freshness>Arena prices last updated: not yet — showing scan prices. Prices refresh every 30 seconds.</p>`;
+  const t = new Date(r.at).toLocaleTimeString('en-GB');
+  return `<p class="muted" data-arena-freshness>Arena prices last updated ${t}${r.stale ? ' · <span class="badge badge-stale">Stale — last refresh failed, showing last good prices</span>' : ''} · refreshes every 30 seconds.</p>`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1474,7 +2019,7 @@ function resetArena() {
 }
 
 /* ------------------------------------------------------------------ */
-/* v7 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
+/* v8 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
 /* endpoint, so large trades come from Binance public REST (lab coins)  */
 /* and GeckoTerminal pool trades (Solana pools). Both free, no key.     */
 /* A failed poll pauses the feed — it never invents a trade.            */
@@ -1537,7 +2082,7 @@ async function pollWhaleTape() {
     state.dash.whalePaused = true; // keep the last real rows, show "paused"
   }
   state.dash.whalePolling = false;
-  if ((location.hash || '#/') === '#/') render();
+  if ((location.hash || '#/') === '#/squeezes') render(); // v8: squeezes dashboard moved off #/
 }
 
 /** Live micro-stats for the 9 agent pills — every number is computed
@@ -1766,7 +2311,7 @@ function checksDrawerHtml(agentId) {
   </div>`;
 }
 
-/** The v7 dashboard: hero balance, 9-checks strip, ticker strip,
+/** The v8 dashboard: hero balance, 9-checks strip, ticker strip,
  *  featured candlestick chart, live paper feed + whale tape. */
 
 /** Market Bias panel (Dec 3): which way are the switched-on strategies
@@ -2579,6 +3124,7 @@ function renderArena() {
   ${state.ai.enabled ? 'The Arena trades automatically while this page is open and prices refresh.' : 'Turn it on from the Squeezes page to start the race.'}
   ${leaderKey ? '' : 'No clear leader yet — a leader needs at least ' + CFG.ai.leaderMinTrades + ' closed trades and ' + CFG.ai.leaderMarginR + 'R ahead of second place.'}
   Switch entries on/off on the <a href="#/strategies">Strategies</a> page.</p>
+  ${arenaFreshnessHtml()}
   <p class="muted">Cadence: 4H is the hourly CoinGecko scan. Sub-hourly intervals (1m / 3m / 5m / 15m) come from
   Binance public candles, sampled once a minute while AI Mode is on — no tick-level data is used anywhere.</p>
   <p><strong>Sort by:</strong>
@@ -2858,7 +3404,7 @@ function renderFresh() {
 
 function renderCoin(id) {
   const c = state.coins.get(id);
-  if (!c || !c.analysis) return `<p class="muted">No data for this coin yet. <a href="#/">Back to today's squeezes</a></p>`;
+  if (!c || !c.analysis) return `<p class="muted">No data for this coin yet. <a href="#/squeezes">Back to today's squeezes</a></p>`;
   const a = c.analysis, m = c.meta;
   const j = state.jupiter[id];
   let jHtml = '<p class="muted">Loading Jupiter quote…</p>';
@@ -2874,7 +3420,7 @@ function renderCoin(id) {
     }
   }
   return `
-  <p><a href="#/${state.lastTab === 'squeezes' ? '' : state.lastTab}">&larr; Back to ${state.lastTab === 'stocks' ? 'Stocks' : state.lastTab === 'fresh' ? 'Fresh' : 'today\'s squeezes'}</a></p>
+  <p><a href="#/${state.lastTab === 'portfolio' ? '' : state.lastTab}">&larr; Back to ${state.lastTab === 'stocks' ? 'Stocks' : state.lastTab === 'fresh' ? 'Fresh' : state.lastTab === 'portfolio' ? 'Portfolio' : 'today\'s squeezes'}</a></p>
   <section class="detail">
     <div class="coin-id">
       ${m.image ? `<img class="coin-img big" src="${esc(m.image)}" alt="" onerror="this.style.display='none'">` : ''}
@@ -2956,8 +3502,9 @@ function renderTrades() {
   </div>
   <h2>Pot over trades</h2>
   ${potChart}
+  ${arenaFreshnessHtml()}
   <h2>Open (${state.paper.open.length})</h2>
-  ${state.paper.open.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Direction</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th></th></tr></thead><tbody>${openRows}</tbody></table>` : '<p class="muted">Nothing open. Pick a coin on the home page and paper-trade it.</p>'}
+  ${state.paper.open.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Direction</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th></th></tr></thead><tbody>${openRows}</tbody></table>` : '<p class="muted">Nothing open. Pick a coin on the Squeezes tab and paper-trade it.</p>'}
   <h2>Closed (${state.paper.closed.length})</h2>
   ${state.paper.closed.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Direction</th><th>How it ended</th><th>Result</th></tr></thead><tbody>${closedRows}</tbody></table>` : '<p class="muted">No closed trades yet.</p>'}
   <p><strong>Direction:</strong> ${dirLine('long')} · ${dirLine('short')}. Fills include 0.07% spread + slippage per fill, so a target pays about +1.94R and a stop about −1.06R — the numbers above are realised, not clean.</p>
@@ -3190,10 +3737,16 @@ function walletHtml() {
   // trading mode, so the button says so and never sits next to a
   // second "mode" label.
   const modeNote = `<span class="wallet-note">Live Paper Mode — real-time CoinGecko prices, play money only</span>`;
+  // v8: paste-a-Solana-address lives in the header next to Connect
+  // Phantom, so a wallet can be loaded without connecting anything.
+  // The draft survives re-renders (state.portfolioDraft, saved on input).
+  const pasteForm = `<span class="wallet-paste"><input id="header-paste-addr" type="text" autocomplete="off" spellcheck="false" placeholder="Paste a Solana address…" value="${esc(state.portfolioDraft)}" size="26" aria-label="Paste a Solana address"><button class="btn btn-ghost" id="header-load-btn">Load</button></span>`;
+  const walletErr = state.walletError ? `<span class="wallet-error">${state.walletError}</span>` : '';
   if (!state.wallet) {
     return `${modeNote}
       <button class="btn btn-ghost" id="connect-btn">Connect Phantom</button>
-      <button class="btn btn-ghost" id="demo-btn">Try without a wallet</button>`;
+      ${pasteForm}
+      <button class="btn btn-ghost" id="demo-btn">Try without a wallet</button>${walletErr}`;
   }
   const label = state.wallet.source === 'demo'
     ? 'Demo wallet ' + truncAddr(state.wallet.address)
@@ -3407,7 +3960,7 @@ function render() {
   if (themeBtn) themeBtn.textContent = (document.documentElement.dataset.theme === 'light' ? '◐ Obsidian' : '☀ Light') + ' theme';
   const soundBtn = $('#sound-btn');
   if (soundBtn) soundBtn.textContent = state.soundMuted ? '🔇 Muted' : '🔊 Sound';
-  app.classList.toggle('dash', hash === '#/' || hash === '');
+  app.classList.toggle('dash', hash === '#/squeezes');
   if (hash.startsWith('#/coin/')) {
     app.innerHTML = renderCoin(decodeURIComponent(hash.slice(7)));
     drawChart();
@@ -3415,6 +3968,11 @@ function render() {
     // loadJupiterFor() marks the entry synchronously, so a re-render
     // never re-triggers the load (avoids a render -> load -> render loop).
     if (!state.jupiter[id]) loadJupiterFor(id).then(() => { if (location.hash === '#/coin/' + encodeURIComponent(id)) render(); });
+  } else if (hash === '#/squeezes') {
+    // v8: Squeezes is the second tab now — Portfolio is home (#/).
+    state.lastTab = 'squeezes';
+    app.innerHTML = renderHome('squeezes');
+    drawDashboardChart();
   } else if (hash === '#/stocks') {
     state.lastTab = 'stocks';
     app.innerHTML = renderHome('stocks');
@@ -3428,7 +3986,7 @@ function render() {
   else if (hash === '#/strategies') app.innerHTML = renderStrategies();
   else if (hash === '#/how') app.innerHTML = renderHow();
   else if (hash === '#/proof') app.innerHTML = renderProof();
-  else { state.lastTab = 'squeezes'; app.innerHTML = renderHome('squeezes'); drawDashboardChart(); }
+  else { state.lastTab = 'portfolio'; app.innerHTML = renderPortfolio(); }
   positionFilterIndicator();
   const search = $('#search');
   if (search) {
@@ -3436,8 +3994,34 @@ function render() {
   }
 }
 
+/** v8: validate what was pasted, then load that wallet's portfolio. */
+function loadPastedPortfolio(inputId) {
+  const input = document.getElementById(inputId);
+  const v = input ? input.value : state.portfolioDraft;
+  const res = validateSolanaAddress(v);
+  if (!res.ok) {
+    state.portfolio.error = res.error;
+    state.portfolioDraft = v;
+    toastNote('Not a valid address', res.error);
+    render();
+    return;
+  }
+  state.portfolioDraft = '';
+  state.portfolio.error = '';
+  location.hash = '#/';
+  loadPortfolio(res.address, 'pasted');
+}
+
+document.addEventListener('input', (e) => {
+  // v8: keep what was typed in a paste box across re-renders (the
+  // 30s price poll re-renders the page and would otherwise wipe it).
+  if (e.target && (e.target.id === 'portfolio-paste-input' || e.target.id === 'header-paste-addr')) {
+    state.portfolioDraft = e.target.value;
+  }
+});
+
 document.addEventListener('click', async (e) => {
-  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn');
+  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn,#header-load-btn,#portfolio-load-btn,#portfolio-connect-btn,#portfolio-demo-btn,#portfolio-forget-btn,#portfolio-refresh-btn,#portfolio-use-connected-btn');
   if (!t) return;
   // v5: every clickable does something visible. A card body opens the
   // coin detail (the payoff bar is for scrubbing, not navigating);
@@ -3511,6 +4095,22 @@ document.addEventListener('click', async (e) => {
     const res = await connectWallet();
     if (!res.ok) alert(res.error + '\n\nTip: use "Try without a wallet" to explore paper trading without a wallet.');
     render();
+  } else if (t.id === 'portfolio-connect-btn') {
+    // v8: same Phantom connect, from the Portfolio tab — a failed
+    // connect shows the inline install message, no alert blocking.
+    t.textContent = 'Connecting…';
+    const res = await connectWallet();
+    if (!res.ok) toastNote('Phantom not connected', res.error);
+    render();
+  } else if (t.id === 'header-load-btn') loadPastedPortfolio('header-paste-addr');
+  else if (t.id === 'portfolio-load-btn') loadPastedPortfolio('portfolio-paste-input');
+  else if (t.id === 'portfolio-use-connected-btn') {
+    if (state.wallet) { location.hash = '#/'; loadPortfolio(state.wallet.address, 'phantom'); }
+  } else if (t.id === 'portfolio-demo-btn') loadSamplePortfolio();
+  else if (t.id === 'portfolio-forget-btn') forgetPortfolio();
+  else if (t.id === 'portfolio-refresh-btn') {
+    if (state.portfolio.demo) loadSamplePortfolio();
+    else if (state.portfolio.address) loadPortfolio(state.portfolio.address, state.portfolio.source || 'pasted');
   } else if (t.id === 'demo-btn') { connectDemo(); render(); }
   else if (t.id === 'disconnect-btn') disconnectWallet();
   else if (t.id === 'reset-pot') { if (confirm('Reset your play pot to $100 and clear all paper-trade history?')) resetPaperPot(); }
@@ -3568,13 +4168,15 @@ async function init() {
   render();
   await loadSampleSnapshot(); // instant, real CoinGecko data from Dec 2
   render();
+  // v8: a wallet saved in this browser reloads its portfolio on launch.
+  if (state.portfolio.address) loadPortfolio(state.portfolio.address, 'pasted');
   // Build order: squeezes first, then stocks in the background.
   // Fresh is snapshot-first; its live flag re-checks run on tab open.
   await runLiveScan();
   if (state.ai.enabled) arenaSignalCheck();
   runStockScan();
   setInterval(refreshPrices, CFG.scan.priceRefreshMs);
-  // v7 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
+  // v8 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
   // and a 1-second session clock that updates in place, no re-render.
   pollWhaleTape();
   setInterval(pollWhaleTape, CFG.whaleTape.pollMs);

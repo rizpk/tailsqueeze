@@ -397,3 +397,25 @@ button.orb { cursor: pointer; font: inherit; color: var(--ink); }
 .bias-bar { flex: 1; height: 10px; border-radius: 5px; background: var(--danger); overflow: hidden; }
 .bias-long { display: block; height: 100%; background: var(--success); }
 .bias-nums { min-width: 130px; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* v8 — Portfolio tab (home): paste box, allocation ring, holdings. */
+.pf-paste { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; margin: 16px 0; max-width: 720px; }
+.pf-paste label { font-weight: 800; display: block; margin-bottom: 8px; }
+.pf-paste-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.pf-paste-row input { flex: 1; min-width: 220px; background: var(--deep); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: 1rem; font-family: ui-monospace, monospace; }
+.pf-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.pf-error { background: var(--bad-bg); border: 1px solid var(--bad); border-radius: 10px; padding: 10px 14px; color: var(--ink); }
+.pf-layout { display: grid; grid-template-columns: minmax(240px, 340px) 1fr; gap: 24px; align-items: start; margin: 8px 0 16px; }
+@media (max-width: 760px) { .pf-layout { grid-template-columns: 1fr; } }
+.pf-ring-wrap { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.pf-ring { width: 180px; height: 180px; border-radius: 50%; flex: none; position: relative; }
+.pf-ring-hole { position: absolute; inset: 28px; background: var(--card); border-radius: 50%; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 0.85rem; color: var(--muted); padding: 8px; }
+.pf-ring-empty { color: var(--muted); padding: 20px 0; }
+.pf-legend { list-style: none; margin: 0; padding: 0; font-size: 0.95rem; }
+.pf-legend li { margin: 4px 0; }
+.pf-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+/* v8 — header paste-a-wallet + Phantom install notice. */
+.wallet-paste { display: inline-flex; gap: 6px; align-items: center; }
+.wallet-paste input { background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 6px 10px; font-size: 0.85rem; font-family: ui-monospace, monospace; max-width: 220px; }
+.wallet-error { font-size: 0.85rem; color: var(--bad); }
+.wallet-error a { color: var(--bad); }

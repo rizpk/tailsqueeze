@@ -50,7 +50,26 @@ window.TailSqueezeConfig = {
     marketsTtlMs: 5 * 60 * 1000, // markets list cache: 5 min
     callGapMsNoKey: 1200, // free tier pacing between CoinGecko calls
     callGapMsWithKey: 400,
-    priceRefreshMs: 60 * 1000,
+    priceRefreshMs: 30 * 1000, // v8: Arena / pot prices refresh every 30s (was 60s)
+  },
+
+  // v8 — Portfolio tab (read-only wallet tracker, no key, no signing).
+  // Holdings: public Solana RPC (keyless). Prices: GeckoTerminal
+  // token_price (30 mints/call, keyless) + CoinGecko simple/price for
+  // SOL as a fallback. P&L is an ESTIMATE from the last N signatures
+  // (average-cost, SOL spent valued at today's SOL price — see app.js).
+  portfolio: {
+    pnlMaxSignatures: 200, // history window for the estimated P&L
+    priceCacheTtlMs: 5 * 60 * 1000, // holdings + prices cache: 5 min
+    tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+    geckoTokenPrice: 'https://api.geckoterminal.com/api/v2/simple/networks/solana/token_price',
+    geckoTokenInfo: 'https://api.geckoterminal.com/api/v2/networks/solana/tokens',
+    // Known mints, so the big names never depend on a metadata fetch.
+    knownTokens: {
+      'So11111111111111111111111111111111111111112': { symbol: 'SOL', name: 'Solana' },
+      'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v': { symbol: 'USDC', name: 'USD Coin' },
+      'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB': { symbol: 'USDT', name: 'Tether USD' },
+    },
   },
 
   // Tab 2 — Stocks: tokenised US stocks on Solana (BackedFi xStocks).
