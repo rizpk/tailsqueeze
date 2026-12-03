@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8.5'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.7'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -50,7 +50,8 @@ const state = {
   paper: { pot: CFG.paper.potStartUsd, open: [], closed: [] },
   watchlist: new Set(storeGet('ts_watch_anon', [])),
   candles: new Map(),     // coinId -> OHLC candles (for AI Mode / Arena signals)
-  ai: { enabled: storeGet('ts_ai_mode', false), lastRun: storeGet('ts_ai_lastrun', null) },
+  ai: { enabled: storeGet('ts_ai_mode', false), lastRun: storeGet('ts_ai_lastrun', null),
+    autoRun: storeGet('ts_ai_autorun', false), lastAutoScanAt: 0 },
   soundMuted: storeGet('ts_sound_muted', CFG.sound.defaultMuted),
   sort: 'default', // 'default' (Ready first) or 'volume' (24h volume first)
   arena: null,            // { pots: { 'strategy@interval': { pot, open, closed } } }
@@ -95,6 +96,7 @@ const state = {
   arenaRefresh: { at: 0, ok: true, stale: false }, // v8.4: 12s price poll freshness
   priceFlash: {}, // v8.4: coinId -> { dir: 'up'|'down', at } from the last price poll — drives the green/red flash
   aiOrbBurst: 0, // v8.4: ms timestamp of the last Arena trade execution — drives the orb burst
+  orbRefreshPulse: 0, // v8.6: ms timestamp of the last 12s price refresh — drives the orb refresh pulse
   walletError: '', // inline Phantom error (e.g. not installed) shown in the header
   // Dec 3 bug fixes: BTC 24h move (trend filter), post-stop cooldowns
   // (coinId -> ms timestamp, 3h after a stop-out), and the drawer state
@@ -102,6 +104,7 @@ const state = {
   btcChg24h: null,
   cooldowns: storeGet('ts_cooldowns', {}), // main pot, persisted
   checksDrawer: null, // agent id whose detail drawer is open, or null
+  sectionFlash: { id: null, until: 0 }, // v8.6: section being flash-highlighted (re-applied by render(), so a 12s poll re-render cannot wipe it mid-flash)
   blocked: [], // scan-guard rejections, session only: { id, reason, at }
 };
 
@@ -1095,6 +1098,11 @@ async function estimatePnl(address, holdings, solPriceNow) {
     return pos.get(mint);
   };
   let skippedMulti = 0, skippedRateLimited = 0, stableOnly = 0, noTokenDelta = 0;
+  // v8.7: the counts behind the P&L explainer — what the window could
+  // and could not measure. A "buy" only counts when SOL/stablecoin left
+  // the wallet with the token; a token that arrived free has no cost.
+  let buysWithCost = 0, receivesNoCost = 0, sellsWithBasis = 0,
+    sellsNoBasis = 0, sellsNoProceeds = 0, failedTx = 0;
   async function fetchTx(sig) {
     for (let a = 0; a <= (CFG.portfolio.pnlTxRetries || 3); a++) {
       try {
@@ -1117,7 +1125,8 @@ async function estimatePnl(address, holdings, solPriceNow) {
     if (i > 0) await sleep(CFG.portfolio.pnlTxDelayMs || 150); // pace: bursts 429 the RPC
     let tx;
     try { tx = await fetchTx(sig); } catch (_) { tx = null; }
-    if (!tx || !tx.meta || tx.meta.err) continue; // failed / unavailable tx: not a trade
+    if (!tx) continue; // rate-limited after retries: already counted in skippedRateLimited
+    if (!tx.meta || tx.meta.err) { failedTx++; continue; } // failed / unavailable tx: not a trade
     const keys = (tx.transaction.message.accountKeys || []).map((k) => (typeof k === 'string' ? k : k.pubkey));
     const wi = keys.indexOf(address);
     if (wi < 0) continue;
@@ -1151,11 +1160,12 @@ async function estimatePnl(address, holdings, solPriceNow) {
     if (d.delta > 0) {
       const cost = solOut * (solPrice || 0) + stableOut;
       if (cost > 0) {
+        buysWithCost++;
         const price = cost / d.delta;
         p.bought += d.delta; p.costUsd += cost; p.qtyBought += d.delta;
         if (!p.firstBuy) p.firstBuy = { price, date: when };
         p.lastBuy = { price, date: when };
-      } else p.noBasisIn += d.delta; // arrived free — no cost basis
+      } else { p.noBasisIn += d.delta; receivesNoCost++; } // arrived free — no cost basis
     } else {
       const amt = -d.delta;
       const proceeds = solIn * (solPrice || 0) + stableIn;
@@ -1166,15 +1176,16 @@ async function estimatePnl(address, holdings, solPriceNow) {
         p.lastSell = { price, date: when };
       }
       if (proceeds > 0 && p.bought > 0) {
+        sellsWithBasis++;
         const avg = p.costUsd / p.bought;
         const take = Math.min(amt, p.bought);
         p.realisedUsd += (proceeds * (take / amt)) - avg * take;
         p.bought -= take;
         p.costUsd -= avg * take;
       } else if (proceeds > 0) {
+        sellsNoBasis++;
         p.noBasisOut = (p.noBasisOut || 0) + amt; // sold with no known basis
-      }
-      // Transfer-out with no proceeds: ignored for P&L.
+      } else sellsNoProceeds++; // transfer-out with no proceeds: ignored for P&L
     }
   }
   state.portfolio.pnlProgress = '';
@@ -1182,7 +1193,15 @@ async function estimatePnl(address, holdings, solPriceNow) {
   const noBuyReason = earliest
     ? `No buys in the scanned window — earliest transaction scanned: ${earliest}. Buys may be older than that, or the tokens arrived another way (airdrop / transfer).`
     : 'No buys in the scanned window.';
-  let realisedUsd = 0, unrealisedUsd = 0;
+  // v8.7: realised P&L used to be summed over HOLDINGS only — a token
+  // that was bought and sold out inside the window vanished from the
+  // table, and its realised profit with it. Live proof, Dec 4, wallet
+  // 6Pqo…eKU1: all 7 sells-with-basis in the 491-tx window were tokens
+  // now held at 0.0, so the app showed Realised $0.00 while the same
+  // method over all mints measures ~$1,788 (rough — SOL is valued at
+  // today's price for every year of history). Sold-out positions now
+  // get their own rows, labelled as sold out, with amount 0.
+  const heldMints = new Set(holdings.map((h) => h.mint));
   const perToken = holdings.map((h) => {
     if (h.mint === solMint) return { ...h, realisedUsd: null, unrealisedUsd: null, avgBuy: null, firstBuy: null, lastSell: null, qtyBought: 0, qtySold: 0, reason: 'SOL is the cash leg — P&L is tracked per token' };
     const p = pos.get(h.mint);
@@ -1194,18 +1213,38 @@ async function estimatePnl(address, holdings, solPriceNow) {
     else if (p.noBasisIn > 0) reason = 'Received, not bought — no cost basis';
     else if (avg == null) reason = noBuyReason;
     else if (h.price == null) reason = 'No live price for this token, so unrealised P&L cannot be priced';
-    if (p.realisedUsd) realisedUsd += p.realisedUsd;
-    if (unrealised != null) unrealisedUsd += unrealised;
     return {
       ...h, realisedUsd: p.realisedUsd || null, unrealisedUsd: unrealised,
       avgBuy: avg, firstBuy: p.firstBuy, lastSell: p.lastSell,
       qtyBought: p.qtyBought, qtySold: p.qtySold, reason,
+      noBasisOut: p.noBasisOut || 0, receivedQty: p.noBasisIn || 0,
     };
   });
+  for (const [mint, p] of pos) {
+    if (heldMints.has(mint) || mint === solMint || STABLES.has(mint)) continue;
+    if (!p.realisedUsd && !p.qtySold && !p.noBasisOut) continue; // nothing measurable to show
+    const avg = p.bought > 0 ? p.costUsd / p.bought : null;
+    perToken.push({
+      mint, symbol: mint.slice(0, 4) + '…' + mint.slice(-4), name: 'Sold out — no longer held',
+      amount: 0, price: null, valueUsd: 0, chg24h: null, priced: false,
+      realisedUsd: p.realisedUsd || null, unrealisedUsd: null,
+      avgBuy: avg, firstBuy: p.firstBuy, lastSell: p.lastSell,
+      qtyBought: p.qtyBought, qtySold: p.qtySold, soldOut: true,
+      reason: 'Bought and sold out inside this window — the realised P&L below is from the sale(s).',
+      noBasisOut: p.noBasisOut || 0, receivedQty: p.noBasisIn || 0,
+    });
+  }
+  let realisedUsd = 0, unrealisedUsd = 0;
+  for (const t of perToken) {
+    if (t.realisedUsd) realisedUsd += t.realisedUsd;
+    if (t.unrealisedUsd != null) unrealisedUsd += t.unrealisedUsd;
+  }
   return {
     window: maxSigs, scanned, windowStart, windowEnd,
     realisedUsd, unrealisedUsd, perToken, skippedMulti,
     skippedRateLimited, stableOnly, noTokenDelta,
+    buysWithCost, receivesNoCost, sellsWithBasis, sellsNoBasis,
+    sellsNoProceeds, failedTx,
     method: 'average-cost',
   };
 }
@@ -1292,11 +1331,21 @@ function portfolioRingHtml(holdings) {
 }
 
 
-/** v8.5: per-token realised+unrealised bar chart (plain canvas, no
- *  library). Two thin bars per token — realised above, unrealised
- *  below — green for a gain, red for a loss, labelled in $. Drawn
- *  from state.portfolio.pnl after render(); a missing canvas or an
- *  empty P&L is a no-op, never an error. */
+/** v8.7: per-token realised+unrealised bar chart (plain canvas, no
+ *  library) — rebuilt after Riz's Dec 4 screenshot of v8.5, where the
+ *  biggest green bar had NO value label, a $0.01 bar was a sliver with
+ *  a clipped label, and the top/bottom meaning was unclear from the
+ *  header alone. Two bars per token — Realised on top (R), Unrealised
+ *  below (U) — with a legend, a zero line, and a $ label ON EVERY bar:
+ *  if the bar is long enough the label sits INSIDE it in dark text
+ *  (always fits, never clipped); otherwise it sits just outside the
+ *  bar end in the bar's colour. A $0.00 bar is a 2px tick at the zero
+ *  line labelled $0.00; a lane with no trade at all shows "—".
+ *  Labels reserve their own space (padR is measured from the longest
+ *  label), so no label can run off the canvas edge. Drawn from
+ *  state.portfolio.pnl after render(); a missing canvas or an empty
+ *  P&L is a no-op, never an error. The drawn rows are also left on
+ *  window.__pnlChartRows so the smoke test can check every label. */
 function drawPnlChart() {
   const canvas = document.getElementById('pnl-chart');
   const pnl = state.portfolio && state.portfolio.pnl;
@@ -1307,40 +1356,103 @@ function drawPnlChart() {
     .filter((t) => t.r != null || t.u != null)
     .sort((a, b) => Math.abs(b.tot) - Math.abs(a.tot))
     .slice(0, 8);
-  const rowH0 = 2 * 9 + 8 + 14;
-  // v8.5: grow the canvas to fit the bars (up to 8 tokens) so no bar
-  // is clipped below the fold; resizing clears the canvas, so draw after.
-  canvas.height = 28 + Math.max(1, Math.min(8, rows.length)) * rowH0 + 10;
   const ctx = canvas.getContext('2d');
-  const W = canvas.width, H = canvas.height;
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--muted') || '#8B94A7';
+  const W = canvas.width;
+  const muted = getComputedStyle(document.documentElement).getPropertyValue('--muted') || '#8B94A7';
+  const label = (v) => (v == null ? '—' : (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2));
   ctx.font = '12px system-ui, sans-serif';
-  if (!rows.length) { ctx.fillText('No realised or unrealised P&L in this window.', 12, 24); return; }
+  if (!rows.length) {
+    ctx.fillStyle = muted;
+    ctx.fillText('No realised or unrealised P&L in this window.', 12, 24);
+    window.__pnlChartRows = [];
+    return;
+  }
   const maxAbs = Math.max(...rows.flatMap((t) => [Math.abs(t.r || 0), Math.abs(t.u || 0), 0.01]));
-  const labelW = 64, padR = 70, barH = 9, gap = 8, rowH = 2 * barH + gap + 14;
+  // Reserve room: symbol column + the longest $ label + a margin, so
+  // no label can ever be clipped at the canvas edge.
+  const symW = Math.max(...rows.map((t) => ctx.measureText(t.sym.slice(0, 10)).width), 40) + 26;
+  const maxLabW = Math.max(...rows.flatMap((t) => [ctx.measureText(label(t.r)).width, ctx.measureText(label(t.u)).width])) + 10;
+  const labelW = symW, padR = maxLabW + 8, barH = 10, laneGap = 3, rowH = 2 * barH + laneGap + 16;
   const hasNeg = rows.some((t) => (t.r || 0) < 0 || (t.u || 0) < 0);
   const zeroX = hasNeg ? labelW + (W - labelW - padR) / 2 : labelW;
-  const scale = (W - labelW - padR - (hasNeg ? (W - labelW - padR) / 2 : 0)) / maxAbs;
-  ctx.fillStyle = '#8B94A7';
-  ctx.fillText('Realised (top bar) · Unrealised (bottom bar) — green gain, red loss', labelW, 14);
+  const span = hasNeg ? (W - labelW - padR) / 2 : (W - labelW - padR);
+  const scale = span / maxAbs;
+  canvas.height = 34 + rows.length * rowH + 8;
+  const H = canvas.height;
+  ctx.font = '12px system-ui, sans-serif'; // resizing the canvas resets the context state, so set the font again
+  ctx.clearRect(0, 0, W, H);
+  // Legend: what R / U mean, and what $0.00 means.
+  ctx.fillStyle = muted;
+  ctx.fillText('R = Realised (top bar) · U = Unrealised (bottom bar) — green gain, red loss · $0.00 = no measurable trade in this window', 8, 14);
+  // Zero line, full height.
+  ctx.strokeStyle = muted;
+  ctx.beginPath(); ctx.moveTo(zeroX, 22); ctx.lineTo(zeroX, 26 + rows.length * rowH); ctx.stroke();
+  window.__pnlChartRows = [];
   rows.forEach((t, i) => {
     const y = 28 + i * rowH;
     ctx.fillStyle = '#E8ECF1';
-    ctx.fillText(t.sym.slice(0, 8), 8, y + barH + 4);
-    [['r', t.r, y], ['u', t.u, y + barH + 2]].forEach(([kind, v, by]) => {
-      if (v == null) return;
-      const w = Math.abs(v) * scale;
-      ctx.fillStyle = v >= 0 ? '#34D399' : '#F87171';
+    ctx.fillText(t.sym.slice(0, 10), 8, y + barH + 3);
+    [['R', t.r, y], ['U', t.u, y + barH + laneGap]].forEach(([kind, v, by]) => {
+      ctx.fillStyle = muted;
+      ctx.fillText(kind, labelW - 14, by + barH);
+      if (v == null) {
+        ctx.fillStyle = muted;
+        ctx.fillText('—', zeroX + 4, by + barH);
+        window.__pnlChartRows.push({ sym: t.sym, kind, v: null, lab: '—', inside: false });
+        return;
+      }
+      const w = v === 0 ? 2 : Math.max(2, Math.abs(v) * scale);
+      const col = v === 0 ? '#8B94A7' : v > 0 ? '#34D399' : '#F87171';
+      const lab = label(v);
+      const labW = ctx.measureText(lab).width;
+      ctx.fillStyle = col;
       if (v >= 0) ctx.fillRect(zeroX, by, w, barH);
       else ctx.fillRect(zeroX - w, by, w, barH);
-      ctx.fillStyle = v >= 0 ? '#34D399' : '#F87171';
-      const lab = (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2);
-      ctx.fillText(lab, v >= 0 ? zeroX + w + 4 : Math.max(4, zeroX - w - ctx.measureText(lab).width - 4), by + barH);
+      // Label INSIDE the bar when it fits (dark text on the colour),
+      // otherwise just outside the bar end (coloured text). Either way
+      // it is drawn — never skipped, never clipped.
+      const inside = w >= labW + 8;
+      if (inside) {
+        ctx.fillStyle = '#0B0E14';
+        ctx.fillText(lab, v >= 0 ? zeroX + w - labW - 4 : zeroX - w + 4, by + barH);
+      } else {
+        ctx.fillStyle = col;
+        ctx.fillText(lab, v >= 0 ? zeroX + w + 4 : Math.max(4, zeroX - w - labW - 4), by + barH);
+      }
+      window.__pnlChartRows.push({ sym: t.sym, kind, v, lab, inside });
     });
   });
-  ctx.strokeStyle = '#8B94A7';
-  ctx.beginPath(); ctx.moveTo(zeroX, 22); ctx.lineTo(zeroX, 28 + rows.length * rowH - 8); ctx.stroke();
+}
+
+/** v8.7: the "why is Realised $0?" explainer — Riz's Dec 4 question
+ *  on live v8.5 (491/500 txs scanned, Realised +$0.00). The honest
+ *  answer is in the counts: Realised only adds up sells whose BUY is
+ *  in the scanned window, and most of a wallet's transactions are not
+ *  trades at all. The chips show the counts; the paragraph says in
+ *  plain words that $0.00 is "nothing measurable", not "you made $0",
+ *  and that true lifetime P&L cannot be computed from on-chain data
+ *  alone when the buy is missing (older than the window, or the token
+ *  arrived by airdrop/transfer). Never present $0.00 as the wallet's
+ *  total profit. */
+function pnlExplainerHtml(pnl) {
+  const n = (v) => (v == null ? 0 : v);
+  const chips = [
+    `${n(pnl.buysWithCost)} buy${n(pnl.buysWithCost) === 1 ? '' : 's'} with a cost`,
+    `${n(pnl.sellsWithBasis)} sell${n(pnl.sellsWithBasis) === 1 ? '' : 's'} measured`,
+    n(pnl.sellsNoBasis) ? `${n(pnl.sellsNoBasis)} sell${n(pnl.sellsNoBasis) === 1 ? '' : 's'} with no buy — profit unknown` : '',
+    n(pnl.receivesNoCost) ? `${n(pnl.receivesNoCost)} token${n(pnl.receivesNoCost) === 1 ? '' : 's'} received, not bought` : '',
+    n(pnl.sellsNoProceeds) ? `${n(pnl.sellsNoProceeds)} transfer${n(pnl.sellsNoProceeds) === 1 ? '' : 's'}-out, no sale` : '',
+    n(pnl.failedTx) ? `${n(pnl.failedTx)} transaction${n(pnl.failedTx) === 1 ? '' : 's'} unreadable` : '',
+  ].filter(Boolean).map((c) => `<span class="pnl-chip">${esc(c)}</span>`).join('');
+  return `<div class="pnl-explainer" data-pnl-explainer>
+    <p><strong>What Realised actually means:</strong> it only adds up the sells this window could measure — a sell counts
+    only when its buy is also in the scanned window. A Realised of $0.00 does <strong>not</strong> mean the wallet made $0:
+    it means no sell in this window had a buy to measure against. Tokens that arrived by airdrop or transfer have no
+    cost on-chain, and buys older than the window are invisible, so the true lifetime profit can't be computed from
+    on-chain data alone. Most transactions are not trades at all — ${n(pnl.noTokenDelta)} of the ${n(pnl.scanned)} scanned
+    here had no token balance change (SOL transfers, staking, program activity).</p>
+    <p class="pnl-chips" data-pnl-counts>${chips}</p>
+  </div>`;
 }
 
 function portfolioPnlHtml() {
@@ -1368,9 +1480,11 @@ function portfolioPnlHtml() {
     const realised = t.realisedUsd != null ? fmtSigned(t.realisedUsd) : '—';
     const unrealised = t.unrealisedUsd != null ? fmtSigned(t.unrealisedUsd) : '—';
     const note = t.reason ? `<br><span class="muted">${esc(t.reason)}</span>` : '';
+    const noBasisNote = t.noBasisOut > 0
+      ? `<br><span class="muted">Sold ${fmtQty(t.noBasisOut)} with no buy in this window — that sale's profit can't be measured, so it is not in Realised.</span>` : '';
     const firstBuy = t.firstBuy ? `${fmtPrice(t.firstBuy.price)}<br><span class="muted">${new Date(t.firstBuy.date * 1000).toLocaleDateString('en-GB')}</span>` : '—';
     const lastSell = t.lastSell ? `${fmtPrice(t.lastSell.price)}<br><span class="muted">${new Date(t.lastSell.date * 1000).toLocaleDateString('en-GB')}</span>` : '—';
-    return `<tr><td><strong>${esc(t.symbol)}</strong> <span class="muted">${esc(t.name)}</span>${note}</td>
+    return `<tr><td><strong>${esc(t.symbol)}</strong> <span class="muted">${esc(t.name)}</span>${note}${noBasisNote}</td>
       <td>${fmtPrice(t.avgBuy)}</td><td>${firstBuy}</td><td>${lastSell}</td>
       <td>${fmtQty(t.qtyBought)} bought<br><span class="muted">${fmtQty(t.qtySold)} sold</span></td>
       <td>${realised}</td><td>${unrealised}</td></tr>`;
@@ -1387,6 +1501,7 @@ function portfolioPnlHtml() {
   <p><strong>Estimated</strong> — average-cost basis, last ${pnl.window} transactions scanned (${pnl.scanned} found). ${win}
   Realised = (sell price − average buy price) × quantity sold. Unrealised = (current price − average buy price) × quantity held.
   ${skips ? `<br><span class="muted">${esc(skips)}.</span>` : ''}<br><span class="muted">SOL spent is valued at today's SOL price — multi-hop swaps and airdrops may be mis-priced. rough estimate, not exact and not tax-accurate.</span></p>
+  ${pnlExplainerHtml(pnl)}
   <div class="stats">
     <div class="stat"><span>Realised (estimated)</span><strong>${fmtSigned(pnl.realisedUsd)}</strong></div>
     <div class="stat"><span>Unrealised (estimated)</span><strong>${fmtSigned(pnl.unrealisedUsd)}</strong></div>
@@ -1395,6 +1510,7 @@ function portfolioPnlHtml() {
     <div class="stat"><span>Transactions scanned</span><strong>${pnl.scanned} / ${pnl.window}</strong></div>
   </div>
   <canvas id="pnl-chart" class="pnl-chart" width="860" height="220" role="img" aria-label="Per-token profit and loss chart: green bars are gains, red bars are losses, one bar for realised and one for unrealised P&L per token"></canvas>
+  <p class="muted">R = Realised (top bar) · U = Unrealised (bottom bar) — green gain, red loss · $0.00 = no measurable trade in this window.</p>
   <div class="scroll-box"><table class="tbl"><thead><tr><th>Token</th><th>Avg buy</th><th>First buy</th><th>Last sell</th><th>Quantity</th><th>Realised (estimated)</th><th>Unrealised (estimated)</th></tr></thead><tbody>${rows}</tbody></table></div>
   ${ranked.length > 5 ? `<p><button class="btn btn-ghost" id="portfolio-pnl-toggle">${pf.showAllPnl ? 'Show top 5' : 'Show all tokens (' + ranked.length + ')'}</button></p>` : ''}`;
 }
@@ -1601,6 +1717,7 @@ async function runLiveScan() {
   state.scan.finishedAt = nowMs();
   finishScan(state.scan, 'squeezes');
   render();
+  maybeAutoRunAi(); // v8.6: AI Mode on + Auto-run on places the best Ready trades after each scan
 }
 
 /* ------------------------------------------------------------------ */
@@ -1778,6 +1895,7 @@ async function refreshPrices() {
     if (state.ai.enabled) arenaSignalCheck();
     // v8: the Arena / pot "Now" numbers are only as fresh as this poll.
     state.arenaRefresh = { at: nowMs(), ok: true, stale: false };
+    state.orbRefreshPulse = nowMs(); // v8.6: the orb rings pulse on every 12s refresh
     render();
   } catch (_) {
     // v8: a failed refresh never silently freezes the numbers — the
@@ -1815,8 +1933,17 @@ function flashNowHtml(coinId, price) {
  *  layout inspired this graphic. */
 function arenaOrbHtml() {
   const burst = state.aiOrbBurst && nowMs() - state.aiOrbBurst < 3000;
+  const refreshPulse = state.orbRefreshPulse && nowMs() - state.orbRefreshPulse < 1500;
+  // v8.6: a live status line under the orb, so the animation is
+  // verifiable — when prices last refreshed, when the next refresh is
+  // due, and when the last execution burst fired (or that there has
+  // not been one yet). The caption now says what actually happens.
+  const r = state.arenaRefresh;
+  const lastRef = r.at ? new Date(r.at).toLocaleTimeString('en-GB') : 'not yet';
+  const nextIn = r.at ? Math.max(0, 12 - Math.floor((nowMs() - r.at) / 1000)) : '—';
+  const lastExec = state.aiOrbBurst ? new Date(state.aiOrbBurst).toLocaleTimeString('en-GB') : 'no executions yet';
   return `<div class="ai-orb-wrap" role="img" aria-label="AI Arena — the AI scans the market and executes paper trades from the centre">
-    <svg class="ai-orb ${burst ? 'orb-burst' : ''}" viewBox="0 0 200 200" aria-hidden="true">
+    <svg class="ai-orb ${burst ? 'orb-burst' : ''} ${refreshPulse ? 'orb-refresh' : ''}" viewBox="0 0 200 200" aria-hidden="true">
       <circle cx="100" cy="100" r="86" class="orb-ring orb-ring-1" />
       <circle cx="100" cy="100" r="68" class="orb-ring orb-ring-2" />
       <circle cx="100" cy="100" r="50" class="orb-ring orb-ring-3" />
@@ -1835,7 +1962,9 @@ function arenaOrbHtml() {
       <path d="M88 110 Q100 118 112 110" class="orb-smile" fill="none" />
       <circle cx="100" cy="100" r="44" class="orb-burst-ring" />
     </svg>
-    <p class="muted orb-caption">${burst ? 'Trade executed — flashing out from the AI core.' : 'The AI core scans every strategy at once. Rings pulse while prices refresh every 12 seconds; a trade execution bursts out from the centre.'}</p>
+    <p class="muted orb-caption">${burst ? 'Trade executed — flashing out from the AI core.' : 'The AI core scans every strategy at once. Rings pulse on every 12-second price refresh; a trade execution bursts out from the centre. Tap "Test burst" below to see the burst now.'}</p>
+    <p class="muted orb-status" data-orb-status>Scanning… · prices last refreshed ${lastRef} · next refresh in ${nextIn === '—' ? '—' : nextIn + 's'} · last execution ${lastExec}</p>
+    <p><button class="btn btn-ghost" id="orb-test-btn" title="Fire the execution burst animation on demand, so you can see it works without waiting for a trade">Test burst</button></p>
   </div>`;
 }
 
@@ -1984,6 +2113,37 @@ function resetPaperPot() {
 /* AI Mode — one-tap top 5 + Strategy Arena. Paper only, 1x, no real   */
 /* money. The arena is a test to FIND a winner, not a promise of one.  */
 /* ------------------------------------------------------------------ */
+
+/** v8.6: Auto-run — when AI Mode AND Auto-run are both on, place the
+ *  best Ready trades automatically at the end of each scan, with NO
+ *  blocking dialog (the manual "Run all best trades" button still shows
+ *  its confirm dialog). Same guarded picks, same $1 risk, same
+ *  correlation guard as the manual flow. Runs at most once per scan
+ *  (guarded by lastAutoScanAt) and never claims a trade was placed
+ *  when it was not — the status line reports the real outcome. */
+function maybeAutoRunAi() {
+  if (!state.ai.enabled || !state.ai.autoRun) return;
+  if (state.ai.lastAutoScanAt === state.scan.finishedAt) return;
+  state.ai.lastAutoScanAt = state.scan.finishedAt;
+  const rawPicks = aiTopPicks();
+  if (!rawPicks.length) return; // status line already says "No Ready coins right now"
+  const guard = aiGuardedPicks(rawPicks);
+  const skipped = guard.skipped.map((s) => {
+    const c = state.coins.get(s.id);
+    return { name: c ? c.meta.name : s.id, reason: s.reason };
+  });
+  const picks = guard.accepted;
+  if (!picks.length) {
+    state.ai.lastRun = { at: nowMs(), placed: [], skipped, auto: true };
+    storeSet('ts_ai_lastrun', state.ai.lastRun);
+    render();
+    return;
+  }
+  const summary2 = placeAiTrades(picks);
+  state.ai.lastRun = { at: nowMs(), placed: summary2.placed.map((t) => t.name), skipped: summary2.skipped, auto: true };
+  storeSet('ts_ai_lastrun', state.ai.lastRun);
+  render();
+}
 
 /** All Ready squeezes on the Squeezes tab, ignoring the search/filter.
  *  Candles ride along so the correlation guard can check whether two
@@ -2495,6 +2655,9 @@ function flashSection(id) {
   // Instant scroll (not smooth): a smooth scroll moves the page under
   // the user's next click, so a fast second tap can land on the wrong
   // pill. The flash highlight still shows where you landed.
+  // v8.6: the flash is recorded in state and re-applied by render(),
+  // so a 12s price-poll re-render cannot wipe it halfway through.
+  state.sectionFlash = { id, until: nowMs() + 1800 };
   el.scrollIntoView({ behavior: 'auto', block: 'start' });
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1800);
@@ -2740,7 +2903,7 @@ function dashboardHtml() {
     const [cls, pill] = agentStatus(a.id, c);
     const target = AGENT_TARGETS[a.id];
     const open = state.checksDrawer === a.id;
-    return `<button type="button" class="agent-pill ${open ? 'active' : ''}" data-agent="${esc(a.id)}" title="${esc(target ? target.label : a.plain)} — tap for its feed status"><div class="ap-name"><span class="ap-icon">${a.icon}</span>${esc(a.name)} <span class="status-pill status-${cls}">${pill}</span></div><div class="ap-stat">${esc(stats[a.id] || a.plain)}</div></button>`;
+    return `<button type="button" class="agent-pill ${open ? 'active' : ''}" data-agent="${esc(a.id)}" title="${esc(target ? target.label : a.plain)} — tap to see its feed status, tap again to jump to it"><div class="ap-name"><span class="ap-icon">${a.icon}</span>${esc(a.name)} <span class="status-pill status-${cls}">${pill}</span></div><div class="ap-stat">${esc(stats[a.id] || a.plain)}</div></button>`;
   });
   const feedRows = paperFeedRows();
   const whale = state.dash.whale;
@@ -3247,9 +3410,23 @@ function finishScan(scan, tab) {
 /** AI Mode box on the Squeezes home page. Plain English, no jargon. */
 function aiBoxHtml() {
   const on = state.ai.enabled;
+  const auto = !!state.ai.autoRun;
   const readyCount = aiCandidates().filter((c) => c.analysis.state === 'ready').length;
   const last = state.ai.lastRun;
-  const lastHtml = last ? `<p class="ai-summary muted">Last run: ${new Date(last.at).toLocaleTimeString()} — placed ${last.placed.length} trade(s)${last.placed.length ? ' (' + last.placed.map((n) => esc(n)).join(', ') + ')' : ''}${last.skipped.length ? '; skipped ' + last.skipped.length + ' (' + last.skipped.map((s) => esc(s.name) + ': ' + esc(s.reason)).join('; ') + ')' : '; nothing skipped'}.</p>` : '';
+  // v8.6: a live status line, so "AI Mode on, nothing happened for 30
+  // minutes" can never be a mystery again — what AI Mode is doing,
+  // whether Auto-run is on, what the last run actually placed, and
+  // that scans are manual (tap "Scan live now" for the next one).
+  const lastRunTxt = last
+    ? `Last run ${new Date(last.at).toLocaleTimeString('en-GB')}${last.auto ? ' (auto)' : ''} — placed ${last.placed.length}`
+    : 'No run yet';
+  const scanTxt = state.scan.running
+    ? `Scanning… ${state.scan.done}/${state.scan.total} checked`
+    : state.scan.finishedAt
+      ? `Last scan finished ${new Date(state.scan.finishedAt).toLocaleTimeString('en-GB')} · next scan: tap "Scan live now"`
+      : 'No scan run yet · tap "Scan live now"';
+  const statusTxt = `AI Mode ${on ? 'on' : 'off'} · Auto-run ${auto ? 'on — places the best Ready trades automatically after each scan (paper, $1 risk each)' : "off — tap 'Run all best trades' to place"} · ${readyCount ? readyCount + ' Ready now' : 'No Ready coins right now'} · ${lastRunTxt} · ${scanTxt}`;
+  const lastHtml = last ? `<p class="ai-summary muted">Last run: ${new Date(last.at).toLocaleTimeString()}${last.auto ? ' (auto-run)' : ''} — placed ${last.placed.length} trade(s)${last.placed.length ? ' (' + last.placed.map((n) => esc(n)).join(', ') + ')' : ''}${last.skipped.length ? '; skipped ' + last.skipped.length + ' (' + last.skipped.map((s) => esc(s.name) + ': ' + esc(s.reason)).join('; ') + ')' : '; nothing skipped'}.</p>` : '';
   return `
   <section class="ai-box ${on ? '' : 'off'}" aria-label="AI Mode">
     <h2>AI Mode ${on ? '— on' : '— off'}</h2>
@@ -3263,10 +3440,12 @@ function aiBoxHtml() {
     trade). Play money only. Nothing here ever touches a real account.</p>
     <div class="ai-row">
       <button class="btn ${on ? 'btn-ghost' : 'btn-primary'} ai-toggle" id="ai-toggle-btn">${on ? 'Turn AI Mode off' : 'Turn AI Mode on'}</button>
+      <button class="btn ${auto ? 'btn-primary' : 'btn-ghost'}" id="ai-autorun-btn" title="When on, AI Mode places the best Ready trades automatically after each scan — paper money only, $1 risk each. When off, nothing is placed until you tap 'Run all best trades'.">Auto-run ${auto ? 'on' : 'off'}</button>
       <button class="btn btn-primary" id="ai-run-btn" ${readyCount ? '' : 'disabled'}>Run all best trades (${readyCount} Ready now)</button>
       <a class="btn btn-ghost" href="#/arena">See the Arena leaderboard</a>
       <a class="btn btn-ghost" href="#/strategies">Pick strategies &amp; intervals</a>
     </div>
+    <p class="muted ai-status" data-ai-status>${esc(statusTxt)}</p>
     ${readyCount === 0 ? '<p class="muted">No confirmed breakouts right now. Coiling coins are being watched — they become Ready only when a closed candle breaks out of the coil.</p>' : ''}
     ${lastHtml}
   </section>`;
@@ -3869,7 +4048,7 @@ function renderHow() {
   <h2>AI Mode — let the app pick, then watch the race</h2>
   <ol class="steps">
     <li><strong>Turn AI Mode on</strong> (on the Squeezes page). It stays on in this browser until you turn it off.</li>
-    <li><strong>Tap “Run all best trades”.</strong> It shows you the 5 tightest Ready squeezes first — entry, stop and target for each — and only places them when you confirm. Each risks $1 of your $100 play pot.</li>
+    <li><strong>Tap “Run all best trades”.</strong> It shows you the 5 tightest Ready squeezes first — entry, stop and target for each — and only places them when you confirm. Each risks $1 of your $100 play pot. Or switch <strong>Auto-run on</strong> next to it: AI Mode then places the best Ready trades by itself after each scan, with no dialog — paper money only, $1 risk each. With Auto-run off, AI Mode on its own never places a trade.</li>
     <li><strong>Watch the Arena.</strong> The same live coins run through every strategy and interval you switched on (see the Strategies page), each with its own $1,000 pot — $10 risked per trade, win about +$19.40, lose about −$10.60 after fill friction. The leaderboard shows which one is actually winning on live prices. A strategy only gets called a leader when it is at least 2R ahead with at least 5 closed trades — and even then it is only a candidate for more paper testing, never a signal to trade for real.</li>
   </ol>`;
 }
@@ -4354,6 +4533,12 @@ function render() {
   else if (hash === '#/proof') app.innerHTML = renderProof();
   else { state.lastTab = 'portfolio'; app.innerHTML = renderPortfolio(); drawPnlChart(); }
   positionFilterIndicator();
+  // v8.6: re-apply an in-progress section flash after the re-render
+  // rebuilt the DOM (see flashSection).
+  if (state.sectionFlash.id && nowMs() < state.sectionFlash.until) {
+    const f = document.getElementById(state.sectionFlash.id);
+    if (f) f.classList.add('flash');
+  }
   const search = $('#search');
   if (search) {
     search.addEventListener('input', (e) => { state.query = e.target.value; render(); const s = $('#search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); });
@@ -4387,7 +4572,7 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('click', async (e) => {
-  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn,#header-load-btn,#portfolio-load-btn,#portfolio-connect-btn,#portfolio-demo-btn,#portfolio-forget-btn,#portfolio-refresh-btn,#portfolio-use-connected-btn,#portfolio-holdings-toggle,#portfolio-pnl-toggle');
+  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-autorun-btn,#ai-run-btn,#orb-test-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn,#header-load-btn,#portfolio-load-btn,#portfolio-connect-btn,#portfolio-demo-btn,#portfolio-forget-btn,#portfolio-refresh-btn,#portfolio-use-connected-btn,#portfolio-holdings-toggle,#portfolio-pnl-toggle');
   if (!t) return;
   // v5: every clickable does something visible. A card body opens the
   // coin detail (the payoff bar is for scrubbing, not navigating);
@@ -4404,12 +4589,30 @@ document.addEventListener('click', async (e) => {
     if (d) { d.hidden = !d.hidden; t.setAttribute('aria-expanded', String(!d.hidden)); }
     return;
   }
-  // Dec 3 redesign: tapping a check opens its detail drawer (feed
-  // status + why coins passed/blocked). The drawer's "Go to it"
-  // button does the old scroll-to-section action.
+  // v8.6: tapping a check opens its detail drawer AND scrolls it into
+  // view with a flash — before this fix render() left the drawer below
+  // the fold, so the tap looked dead. A SECOND tap on the same pill
+  // jumps to the section (the same action as the drawer's "Go to it"
+  // button); the pill title says so.
   if (t.dataset.agent) {
-    state.checksDrawer = state.checksDrawer === t.dataset.agent ? null : t.dataset.agent;
+    const id = t.dataset.agent;
+    if (state.checksDrawer === id) {
+      state.checksDrawer = null;
+      render();
+      setTimeout(() => agentAction(id), 50);
+      return;
+    }
+    state.checksDrawer = id;
     render();
+    setTimeout(() => {
+      const d = document.getElementById('checks-drawer');
+      if (d) {
+        d.scrollIntoView({ behavior: 'auto', block: 'start' });
+        state.sectionFlash = { id: 'checks-drawer', until: nowMs() + 1800 };
+        d.classList.add('flash');
+        setTimeout(() => d.classList.remove('flash'), 1800);
+      }
+    }, 50);
     return;
   }
   if (t.dataset.gotoAgent) {
@@ -4487,6 +4690,17 @@ document.addEventListener('click', async (e) => {
     state.ai.enabled = !state.ai.enabled;
     storeSet('ts_ai_mode', state.ai.enabled);
     if (state.ai.enabled) arenaSignalCheck();
+    render();
+  } else if (t.id === 'ai-autorun-btn') {
+    // v8.6: Auto-run is a plain toggle, stored in this browser. It only
+    // takes effect while AI Mode is on; the AI box status line says so.
+    state.ai.autoRun = !state.ai.autoRun;
+    storeSet('ts_ai_autorun', state.ai.autoRun);
+    render();
+  } else if (t.id === 'orb-test-btn') {
+    // v8.6: fire the orb execution burst on demand, so the animation
+    // is verifiable without waiting for a trade to execute.
+    state.aiOrbBurst = nowMs();
     render();
   } else if (t.id === 'ai-run-btn') showAiConfirm();
   else if (t.id === 'settings-btn') showSettings();
