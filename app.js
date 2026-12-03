@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8.3'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.4'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -90,7 +90,9 @@ const state = {
     error: '', loading: false, pnl: null, pnlProgress: '',
   },
   portfolioDraft: '', // text typed into a paste box (survives re-renders)
-  arenaRefresh: { at: 0, ok: true, stale: false }, // v8: 30s price poll freshness
+  arenaRefresh: { at: 0, ok: true, stale: false }, // v8.4: 12s price poll freshness
+  priceFlash: {}, // v8.4: coinId -> { dir: 'up'|'down', at } from the last price poll — drives the green/red flash
+  aiOrbBurst: 0, // v8.4: ms timestamp of the last Arena trade execution — drives the orb burst
   walletError: '', // inline Phantom error (e.g. not installed) shown in the header
   // Dec 3 bug fixes: BTC 24h move (trend filter), post-stop cooldowns
   // (coinId -> ms timestamp, 3h after a stop-out), and the drawer state
@@ -404,7 +406,7 @@ async function cgFetch(path, { retries = 2 } = {}) {
 
 /* v6: one displayed price everywhere — the markets-row price
  *  (meta.current_price), which the ticker strip also uses and the
- *  30s price poll keeps fresh. The analysis price is the 4h candle
+ *  12s price poll keeps fresh. The analysis price is the 4h candle
  *  close at scan time; showing it on cards while the strip showed
  *  the live price gave two different BTC prices at once (audit:
  *  strip $59,698 vs cards $59,747). Entry/stop/target still come
@@ -1036,37 +1038,84 @@ async function fetchPortfolioLive(address) {
 }
 
 /** Estimated P&L from transaction history — average-cost basis.
- *  Walks the last N signatures (CFG.portfolio.pnlMaxSignatures) and
- *  parses each transaction's balance changes: a token in with SOL or
- *  a stablecoin out is a buy (cost = what left the wallet); a token
- *  out with SOL/stablecoin in is a sell (proceeds = what arrived).
+ *  v8.4 diagnosis (live check on a real wallet, Dec 3): the section
+ *  went blank for three reasons.
+ *  (1) CHRONOLOGY: getSignaturesForAddress returns newest-first and the
+ *  old code walked it in that order — a sell was processed BEFORE the
+ *  buy that funded it, so the sell hit "no basis" and realised P&L was
+ *  never recorded. Transactions are now processed OLDEST-FIRST.
+ *  (2) RATE LIMITS: 200 unpaced getTransaction calls in a burst 429 the
+ *  RPC (seen live from curl) and every failure was silently skipped
+ *  with `catch { continue }` — buys vanished with no trace. Calls are
+ *  now paced (150 ms) with retries, and skipped-for-rate-limit txs are
+ *  counted and shown. (3) SPARSE TRADES: ~90% of this wallet's txs have
+ *  no token balance change at all (SOL transfers / staking / program
+ *  activity) and only ~3% are single-token trades, so most holdings
+ *  legitimately have no buy in the window — the table now says so in
+ *  plain words with the earliest scanned date, instead of a bare "—".
+ *  Method: a token in with SOL/stablecoin out is a buy (cost = what
+ *  left the wallet); a token out with SOL/stablecoin in is a sell.
  *  SOL spent is valued at TODAY's SOL price — history prices are not
  *  fetched — so this is a rough estimate, never exact, never tax
- *  advice. Multi-token swaps in one transaction are skipped, not
- *  guessed; tokens that arrived free (airdrops, transfers-in) have
- *  no cost basis and show "—". Failed transactions are skipped. */
+ *  advice. Multi-token swaps are skipped, not guessed; tokens that
+ *  arrived free (airdrops, transfers-in) have no cost basis. */
 async function estimatePnl(address, holdings, solPriceNow) {
   const solMint = CFG.jupiter.solMint;
   const solPrice = solPriceNow != null ? solPriceNow : (holdings.find((h) => h.mint === solMint) || {}).price;
   const STABLES = new Set([CFG.jupiter.usdcMint, 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB']);
-  const sigs = await solanaRpcCall('getSignaturesForAddress', [address, { limit: CFG.portfolio.pnlMaxSignatures }]);
-  if (!Array.isArray(sigs)) throw new Error('Unexpected transaction-history response from the Solana RPC.');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const maxSigs = CFG.portfolio.pnlMaxSignatures || 500;
+  // Paginate signatures (newest-first from the RPC) until the window
+  // is full or history runs out.
+  const sigs = [];
+  let before = null;
+  while (sigs.length < maxSigs) {
+    const want = Math.min(200, maxSigs - sigs.length);
+    const opts = { limit: want };
+    if (before) opts.before = before;
+    const page = await solanaRpcCall('getSignaturesForAddress', [address, opts]);
+    if (!Array.isArray(page) || !page.length) break;
+    sigs.push(...page);
+    before = page[page.length - 1].signature;
+    if (page.length < want) break;
+  }
   const scanned = sigs.length;
-  const pos = new Map(); // mint -> { bought, costUsd, realisedUsd, noBasisIn, noBasisOut, skipped }
+  const windowStart = scanned ? sigs[sigs.length - 1].blockTime : null; // oldest scanned
+  const windowEnd = scanned ? sigs[0].blockTime : null; // newest scanned
+  const timeOf = new Map(sigs.map((s) => [s.signature, s.blockTime]));
+  const pos = new Map(); // mint -> per-token P&L record
   const posFor = (mint) => {
-    if (!pos.has(mint)) pos.set(mint, { bought: 0, costUsd: 0, realisedUsd: 0, noBasisIn: 0, noBasisOut: 0, skipped: false });
+    if (!pos.has(mint)) pos.set(mint, {
+      bought: 0, costUsd: 0, realisedUsd: 0, qtyBought: 0, qtySold: 0,
+      proceedsUsd: 0, firstBuy: null, lastBuy: null, lastSell: null,
+      noBasisIn: 0, noBasisOut: 0, skipped: false,
+    });
     return pos.get(mint);
   };
-  let skippedMulti = 0;
-  for (let i = 0; i < sigs.length; i++) {
-    const sig = sigs[i].signature;
+  let skippedMulti = 0, skippedRateLimited = 0, stableOnly = 0, noTokenDelta = 0;
+  async function fetchTx(sig) {
+    for (let a = 0; a <= (CFG.portfolio.pnlTxRetries || 3); a++) {
+      try {
+        return await solanaRpcCall('getTransaction', [sig, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
+      } catch (_) {
+        if (a < (CFG.portfolio.pnlTxRetries || 3)) await sleep(500 * (a + 1)); // back off on 429/5xx
+      }
+    }
+    skippedRateLimited++;
+    return null;
+  }
+  // OLDEST FIRST — average-cost only works in chronological order: a
+  // sell must see the buy that funded it, or realised P&L is lost.
+  const ordered = [...sigs].reverse();
+  for (let i = 0; i < ordered.length; i++) {
+    const sig = ordered[i].signature;
+    const when = timeOf.get(sig) || null;
     state.portfolio.pnlProgress = `Reading transactions ${i + 1}/${scanned}…`;
     if (i % 10 === 9) render();
+    if (i > 0) await sleep(CFG.portfolio.pnlTxDelayMs || 150); // pace: bursts 429 the RPC
     let tx;
-    try {
-      tx = await solanaRpcCall('getTransaction', [sig, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
-    } catch (_) { continue; }
-    if (!tx || !tx.meta || tx.meta.err) continue; // failed tx: not a trade
+    try { tx = await fetchTx(sig); } catch (_) { tx = null; }
+    if (!tx || !tx.meta || tx.meta.err) continue; // failed / unavailable tx: not a trade
     const keys = (tx.transaction.message.accountKeys || []).map((k) => (typeof k === 'string' ? k : k.pubkey));
     const wi = keys.indexOf(address);
     if (wi < 0) continue;
@@ -1081,9 +1130,10 @@ async function estimatePnl(address, holdings, solPriceNow) {
     const deltas = [...new Set([...Object.keys(pre), ...Object.keys(post)])]
       .map((m) => ({ mint: m, delta: (post[m] || 0) - (pre[m] || 0) }))
       .filter((d) => Math.abs(d.delta) > 0);
-    if (!deltas.length) continue;
+    if (!deltas.length) { noTokenDelta++; continue; }
     const stableDelta = deltas.filter((d) => STABLES.has(d.mint)).reduce((s, d) => s + d.delta, 0);
     const tradeDeltas = deltas.filter((d) => !STABLES.has(d.mint));
+    if (tradeDeltas.length === 0) { stableOnly++; continue; } // stablecoin-only move, not a token trade
     if (tradeDeltas.length !== 1) {
       // Multi-hop / multi-token transaction: skip it rather than guess.
       skippedMulti += tradeDeltas.length;
@@ -1098,11 +1148,21 @@ async function estimatePnl(address, holdings, solPriceNow) {
     const stableIn = stableDelta > 0 ? stableDelta : 0;
     if (d.delta > 0) {
       const cost = solOut * (solPrice || 0) + stableOut;
-      if (cost > 0) { p.bought += d.delta; p.costUsd += cost; }
-      else p.noBasisIn += d.delta; // arrived free — no cost basis
+      if (cost > 0) {
+        const price = cost / d.delta;
+        p.bought += d.delta; p.costUsd += cost; p.qtyBought += d.delta;
+        if (!p.firstBuy) p.firstBuy = { price, date: when };
+        p.lastBuy = { price, date: when };
+      } else p.noBasisIn += d.delta; // arrived free — no cost basis
     } else {
       const amt = -d.delta;
       const proceeds = solIn * (solPrice || 0) + stableIn;
+      p.qtySold += amt;
+      if (proceeds > 0) {
+        const price = proceeds / amt;
+        p.proceedsUsd += proceeds;
+        p.lastSell = { price, date: when };
+      }
       if (proceeds > 0 && p.bought > 0) {
         const avg = p.costUsd / p.bought;
         const take = Math.min(amt, p.bought);
@@ -1116,23 +1176,34 @@ async function estimatePnl(address, holdings, solPriceNow) {
     }
   }
   state.portfolio.pnlProgress = '';
+  const earliest = windowStart ? new Date(windowStart * 1000).toLocaleDateString('en-GB') : null;
+  const noBuyReason = earliest
+    ? `No buys in the scanned window — earliest transaction scanned: ${earliest}. Buys may be older than that, or the tokens arrived another way (airdrop / transfer).`
+    : 'No buys in the scanned window.';
   let realisedUsd = 0, unrealisedUsd = 0;
   const perToken = holdings.map((h) => {
-    if (h.mint === solMint) return { ...h, realisedUsd: null, unrealisedUsd: null, reason: 'SOL is the cash leg — P&L is tracked per token' };
+    if (h.mint === solMint) return { ...h, realisedUsd: null, unrealisedUsd: null, avgBuy: null, firstBuy: null, lastSell: null, qtyBought: 0, qtySold: 0, reason: 'SOL is the cash leg — P&L is tracked per token' };
     const p = pos.get(h.mint);
-    if (!p) return { ...h, realisedUsd: null, unrealisedUsd: null, reason: 'No trades in the scanned window' };
+    if (!p) return { ...h, realisedUsd: null, unrealisedUsd: null, avgBuy: null, firstBuy: null, lastSell: null, qtyBought: 0, qtySold: 0, reason: noBuyReason };
     const avg = p.bought > 0 ? p.costUsd / p.bought : null;
     let unrealised = null, reason = null;
     if (avg != null && h.price != null) unrealised = (h.price - avg) * h.amount;
-    else if (p.noBasisIn > 0 || p.skipped) reason = p.skipped ? 'Multi-hop swaps in this window — skipped, not guessed' : 'Received, not bought — no cost basis';
-    else if (avg == null) reason = 'No buys in the scanned window';
+    else if (p.skipped) reason = 'Multi-hop swaps in this window — skipped, not guessed';
+    else if (p.noBasisIn > 0) reason = 'Received, not bought — no cost basis';
+    else if (avg == null) reason = noBuyReason;
+    else if (h.price == null) reason = 'No live price for this token, so unrealised P&L cannot be priced';
     if (p.realisedUsd) realisedUsd += p.realisedUsd;
     if (unrealised != null) unrealisedUsd += unrealised;
-    return { ...h, realisedUsd: p.realisedUsd || null, unrealisedUsd: unrealised, reason };
+    return {
+      ...h, realisedUsd: p.realisedUsd || null, unrealisedUsd: unrealised,
+      avgBuy: avg, firstBuy: p.firstBuy, lastSell: p.lastSell,
+      qtyBought: p.qtyBought, qtySold: p.qtySold, reason,
+    };
   });
   return {
-    window: CFG.portfolio.pnlMaxSignatures, scanned,
+    window: maxSigs, scanned, windowStart, windowEnd,
     realisedUsd, unrealisedUsd, perToken, skippedMulti,
+    skippedRateLimited, stableOnly, noTokenDelta,
     method: 'average-cost',
   };
 }
@@ -1229,23 +1300,39 @@ function portfolioPnlHtml() {
   if (!pnl) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">Reading transaction history…</p>`;
   if (pnl.error) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">${esc(pnl.error)}</p>`;
   const fmtSigned = (v) => (v == null ? '—' : (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2));
+  const fmtPrice = (v) => (v == null ? '—' : '$' + (v >= 1 ? v.toFixed(4) : v >= 0.01 ? v.toFixed(6) : v.toFixed(8)));
+  const fmtQty = (v) => (v == null || !v ? '—' : v.toLocaleString('en-US', { maximumFractionDigits: 2 }));
   const rows = pnl.perToken.map((t) => {
     const realised = t.realisedUsd != null ? fmtSigned(t.realisedUsd) : '—';
     const unrealised = t.unrealisedUsd != null ? fmtSigned(t.unrealisedUsd) : '—';
     const note = t.reason ? `<br><span class="muted">${esc(t.reason)}</span>` : '';
+    const firstBuy = t.firstBuy ? `${fmtPrice(t.firstBuy.price)}<br><span class="muted">${new Date(t.firstBuy.date * 1000).toLocaleDateString('en-GB')}</span>` : '—';
+    const lastSell = t.lastSell ? `${fmtPrice(t.lastSell.price)}<br><span class="muted">${new Date(t.lastSell.date * 1000).toLocaleDateString('en-GB')}</span>` : '—';
     return `<tr><td><strong>${esc(t.symbol)}</strong> <span class="muted">${esc(t.name)}</span>${note}</td>
+      <td>${fmtPrice(t.avgBuy)}</td><td>${firstBuy}</td><td>${lastSell}</td>
+      <td>${fmtQty(t.qtyBought)} bought<br><span class="muted">${fmtQty(t.qtySold)} sold</span></td>
       <td>${realised}</td><td>${unrealised}</td></tr>`;
   }).join('');
+  const win = pnl.windowStart && pnl.windowEnd
+    ? `Window: ${new Date(pnl.windowStart * 1000).toLocaleDateString('en-GB')} → ${new Date(pnl.windowEnd * 1000).toLocaleDateString('en-GB')}.`
+    : '';
+  const skips = [
+    pnl.skippedRateLimited ? `${pnl.skippedRateLimited} transaction(s) skipped — the RPC rate-limited them, even after retries` : '',
+    pnl.skippedMulti ? `${pnl.skippedMulti} multi-token swap leg(s) skipped, not guessed` : '',
+    pnl.noTokenDelta ? `${pnl.noTokenDelta} transaction(s) had no token balance change (SOL transfers / staking / program activity)` : '',
+  ].filter(Boolean).join(' · ');
   return `<h2>Wallet performance — estimated P&amp;L</h2>
-  <p><strong>Estimated</strong> — average-cost basis, last ${pnl.window} transactions scanned (${pnl.scanned} found).
+  <p><strong>Estimated</strong> — average-cost basis, last ${pnl.window} transactions scanned (${pnl.scanned} found). ${win}
+  Realised = (sell price − average buy price) × quantity sold. Unrealised = (current price − average buy price) × quantity held.
+  ${skips ? `<br><span class="muted">${esc(skips)}.</span>` : ''}</p>
   SOL spent is valued at today's SOL price, not the price on the day — multi-hop swaps and airdrops may be
-  mis-priced. This is a rough estimate, not exact and not tax-accurate.${pnl.skippedMulti ? ` ${pnl.skippedMulti} multi-token swap leg(s) skipped, not guessed.` : ''}</p>
+  mis-priced. This is a rough estimate, not exact and not tax-accurate.</p>
   <div class="stats">
     <div class="stat"><span>Realised (estimated)</span><strong>${fmtSigned(pnl.realisedUsd)}</strong></div>
     <div class="stat"><span>Unrealised (estimated)</span><strong>${fmtSigned(pnl.unrealisedUsd)}</strong></div>
     <div class="stat"><span>Transactions scanned</span><strong>${pnl.scanned} / ${pnl.window}</strong></div>
   </div>
-  <table class="tbl"><thead><tr><th>Token</th><th>Realised (estimated)</th><th>Unrealised (estimated)</th></tr></thead><tbody>${rows}</tbody></table>`;
+  <table class="tbl"><thead><tr><th>Token</th><th>Avg buy</th><th>First buy</th><th>Last sell</th><th>Quantity</th><th>Realised (estimated)</th><th>Unrealised (estimated)</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 function renderPortfolio() {
@@ -1592,6 +1679,9 @@ async function ensureFreshLive() {
 
 async function refreshPrices() {
   try {
+    // v8.4: snapshot prices BEFORE the poll so every move can flash green/red.
+    const before = new Map();
+    for (const [id, c] of state.coins) if (c.meta.current_price != null) before.set(id, c.meta.current_price);
     await fetchMarkets();
     const updateFrom = (rows) => {
       for (const row of rows) {
@@ -1604,6 +1694,18 @@ async function refreshPrices() {
     };
     updateFrom(state.markets);
     try { updateFrom(await fetchStockMarkets()); } catch (_) { /* stocks refresh is a bonus */ }
+    // v8.4: compare after the poll — a move of >=0.01% flashes on the
+    // next render (My Pot + Strategies Live "Now" cells). Tiny dust
+    // moves (<0.01%) do not flash, so the page is not a strobe.
+    const flash = {};
+    for (const [id, old] of before) {
+      const c = state.coins.get(id);
+      const now = c && c.meta.current_price != null ? c.meta.current_price : null;
+      if (now != null && old > 0 && Math.abs(now - old) / old >= 0.0001) {
+        flash[id] = { dir: now > old ? 'up' : 'down', at: nowMs() };
+      }
+    }
+    state.priceFlash = flash;
     evaluatePaperTrades();
     evaluateArenaTrades();
     if (state.ai.enabled) arenaSignalCheck();
@@ -1619,13 +1721,62 @@ async function refreshPrices() {
 }
 
 /** v8: one freshness line for the Arena and My Pot "Now" numbers —
- *  when the 30s price poll last succeeded, and a Stale label when it
+ *  when the 12s price poll last succeeded, and a Stale label when it
  *  last failed. Never shows a frozen price as live. */
+/* v8.4: exchange-style price flash — the "Now" cell for a coin whose
+ *  price moved in the last poll flashes green (up, ▲) or red (down, ▼)
+ *  and fades back over ~0.8s (CSS .price-flash). A flash older than 30s
+ *  is stale and renders plain, so a re-render minutes later does not
+ *  re-flash an old move. */
+function flashNowHtml(coinId, price) {
+  if (price == null) return '—';
+  const f = state.priceFlash && state.priceFlash[coinId];
+  if (!f || nowMs() - f.at > 30000) return E.fmtPrice(price);
+  const cls = f.dir === 'up' ? 'flash-up' : 'flash-down';
+  const arrow = f.dir === 'up' ? '▲' : '▼';
+  return `<span class="price-flash ${cls}">${arrow} ${E.fmtPrice(price)}</span>`;
+}
+
+/* v8.4: the AI Arena orb — the visual reference is the CellGemma page
+ *  (a central brain with animated activity around it), redrawn here as
+ *  a central AI orb/robot for trading: pulsing rings, radiating scan
+ *  lines and nodes, and a burst that fires out from the centre whenever
+ *  the Arena executes a trade. Pure inline SVG + CSS, no external
+ *  model, no image download, no library — CellGemma itself is a
+ *  DeepMind biology model for cell responses to medicine and has
+ *  nothing to do with trading, so it is NOT integrated; only its page
+ *  layout inspired this graphic. */
+function arenaOrbHtml() {
+  const burst = state.aiOrbBurst && nowMs() - state.aiOrbBurst < 3000;
+  return `<div class="ai-orb-wrap" role="img" aria-label="AI Arena — the AI scans the market and executes paper trades from the centre">
+    <svg class="ai-orb ${burst ? 'orb-burst' : ''}" viewBox="0 0 200 200" aria-hidden="true">
+      <circle cx="100" cy="100" r="86" class="orb-ring orb-ring-1" />
+      <circle cx="100" cy="100" r="68" class="orb-ring orb-ring-2" />
+      <circle cx="100" cy="100" r="50" class="orb-ring orb-ring-3" />
+      <g class="orb-rays">
+        <line x1="100" y1="100" x2="100" y2="18" /><line x1="100" y1="100" x2="171" y2="59" />
+        <line x1="100" y1="100" x2="171" y2="141" /><line x1="100" y1="100" x2="100" y2="182" />
+        <line x1="100" y1="100" x2="29" y2="141" /><line x1="100" y1="100" x2="29" y2="59" />
+      </g>
+      <g class="orb-nodes">
+        <circle cx="100" cy="18" r="4" /><circle cx="171" cy="59" r="4" /><circle cx="171" cy="141" r="4" />
+        <circle cx="100" cy="182" r="4" /><circle cx="29" cy="141" r="4" /><circle cx="29" cy="59" r="4" />
+      </g>
+      <circle cx="100" cy="100" r="34" class="orb-core" />
+      <circle cx="88" cy="96" r="5" class="orb-eye" />
+      <circle cx="112" cy="96" r="5" class="orb-eye" />
+      <path d="M88 110 Q100 118 112 110" class="orb-smile" fill="none" />
+      <circle cx="100" cy="100" r="44" class="orb-burst-ring" />
+    </svg>
+    <p class="muted orb-caption">${burst ? 'Trade executed — flashing out from the AI core.' : 'The AI core scans every strategy at once. Rings pulse while prices refresh every 12 seconds; a trade execution bursts out from the centre.'}</p>
+  </div>`;
+}
+
 function arenaFreshnessHtml() {
   const r = state.arenaRefresh;
-  if (!r.at) return `<p class="muted" data-arena-freshness>Arena prices last updated: not yet — showing scan prices. Prices refresh every 30 seconds.</p>`;
+  if (!r.at) return `<p class="muted" data-arena-freshness>Arena prices last updated: not yet — showing scan prices. Prices refresh every 12 seconds.</p>`;
   const t = new Date(r.at).toLocaleTimeString('en-GB');
-  return `<p class="muted" data-arena-freshness>Arena prices last updated ${t}${r.stale ? ' · <span class="badge badge-stale">Stale — last refresh failed, showing last good prices</span>' : ''} · refreshes every 30 seconds.</p>`;
+  return `<p class="muted" data-arena-freshness>Arena prices last updated ${t}${r.stale ? ' · <span class="badge badge-stale">Stale — last refresh failed, showing last good prices</span>' : ''} · refreshes every 12 seconds.</p>`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2001,6 +2152,7 @@ function arenaOpenTrade(entryKey, coinId, signal) {
     strategy: entryKey, reason: signal.reason || '',
   };
   pot.open.push(trade);
+  state.aiOrbBurst = nowMs(); // v8.4: the orb bursts when a trade executes
   saveArena();
   notifyTrade('open', { name: `${c.meta.name} · ${signal.strategyId || entryKey}`, direction: signal.direction, pnlUsd: null,
     reason: `Arena · entry ${E.fmtPrice(signal.plan.entry)} · risk $${trade.riskUsd.toFixed(2)}` });
@@ -3086,7 +3238,7 @@ function strategiesLiveHtml() {
     const openRows = pot.open.map((t) => {
       const p = openPnl(t);
       return `<tr><td><strong>${esc(t.name)}</strong></td><td>${t.direction === 'up' ? 'Long' : 'Short'}</td>
-        <td>${E.fmtPrice(t.entry)}</td><td>${p.price != null ? E.fmtPrice(p.price) : '—'}</td>
+        <td>${E.fmtPrice(t.entry)}</td><td>${flashNowHtml(t.coinId, p.price)}</td>
         <td>${E.fmtPrice(t.stop)}</td><td>${E.fmtPrice(t.target)}</td>
         <td class="${p.pnlUsd == null ? '' : p.pnlUsd >= 0 ? 'win' : 'lose'}">${p.pnlUsd == null ? '—' : (p.pnlUsd >= 0 ? '+' : '−') + '$' + Math.abs(p.pnlUsd).toFixed(2) + ' (' + (p.r >= 0 ? '+' : '') + p.r.toFixed(2) + 'R)'}</td>
         <td><span class="status-pill status-ok">Open</span></td></tr>`;
@@ -3225,6 +3377,7 @@ function renderArena() {
   ${state.ai.enabled ? 'The Arena trades automatically while this page is open and prices refresh.' : 'Turn it on from the Squeezes page to start the race.'}
   ${leaderKey ? '' : 'No clear leader yet — a leader needs at least ' + CFG.ai.leaderMinTrades + ' closed trades and ' + CFG.ai.leaderMarginR + 'R ahead of second place.'}
   Switch entries on/off on the <a href="#/strategies">Strategies</a> page.</p>
+  ${arenaOrbHtml()}
   ${arenaFreshnessHtml()}
   <p class="muted">Cadence: 4H is the hourly CoinGecko scan. Sub-hourly intervals (1m / 3m / 5m / 15m) come from
   Binance public candles, sampled once a minute while AI Mode is on — no tick-level data is used anywhere.</p>
@@ -3397,6 +3550,7 @@ function renderHome(tab) {
     <input id="search" type="search" placeholder="Search…" value="${esc(state.query)}" aria-label="Search">
     <button class="btn btn-primary" id="${scanBtnId}" ${scan.running ? 'disabled title="A scan is already running — the button comes back when it finishes"' : ''}>${scan.running ? 'Scanning…' : 'Scan live now'}</button>
   </section>
+  ${scan.running ? `<div class="scan-sweep" role="img" aria-label="Scanning — radar sweep in progress"><span class="sweep-beam"></span><span class="sweep-dot sweep-dot-1"></span><span class="sweep-dot sweep-dot-2"></span><span class="sweep-dot sweep-dot-3"></span></div>` : ''}
   ${scan.running && scan.total > 0 ? `<div class="progress"><div class="bar" style="width:${Math.round(100 * scan.done / scan.total)}%"></div></div>
   <p class="muted">${scan.done === 0 ? 'Connecting to CoinGecko…' : `Scanning CoinGecko, ${scan.done} of ${scan.total} checked… (free tier: about 1 per second)`}</p>
   <p class="muted">The scan button is disabled while a scan runs — it comes back when this finishes. The site also auto-scans on load, so the button starts disabled for about a minute.</p>` : ''}
@@ -3554,7 +3708,7 @@ function renderTrades() {
     const c = state.coins.get(t.coinId);
     const price = c && c.meta.current_price != null ? c.meta.current_price : null;
     return `<tr><td>${esc(t.name)}${t.ai ? ' <span class="leader-badge">AI</span>' : ''}</td><td>${t.direction === 'up' ? 'Long' : 'Short'}</td>
-      <td>${E.fmtPrice(t.entry)}</td><td>${price != null ? E.fmtPrice(price) : '—'}</td>
+      <td>${E.fmtPrice(t.entry)}</td><td>${flashNowHtml(t.coinId, price)}</td>
       <td>${E.fmtPrice(t.stop)}</td><td>${E.fmtPrice(t.target)}</td>
       <td><button class="btn btn-ghost" data-close-trade="${esc(t.id)}">Close now</button></td></tr>`;
   }).join('');
@@ -4159,7 +4313,7 @@ function loadPastedPortfolio(inputId) {
 
 document.addEventListener('input', (e) => {
   // v8: keep what was typed in a paste box across re-renders (the
-  // 30s price poll re-renders the page and would otherwise wipe it).
+  // 12s price poll re-renders the page and would otherwise wipe it).
   if (e.target && (e.target.id === 'portfolio-paste-input' || e.target.id === 'header-paste-addr')) {
     state.portfolioDraft = e.target.value;
   }

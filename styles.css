@@ -419,3 +419,44 @@ button.orb { cursor: pointer; font: inherit; color: var(--ink); }
 .wallet-paste input { background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 6px 10px; font-size: 0.85rem; font-family: ui-monospace, monospace; max-width: 220px; }
 .wallet-error { font-size: 0.85rem; color: var(--bad); }
 .wallet-error a { color: var(--bad); }
+
+/* ---- v8.4: exchange-style price flash (12s Arena / pot poll) ---- */
+.price-flash { display: inline-block; padding: 1px 6px; border-radius: 6px; font-weight: 600; animation: flash-fade 0.8s ease-out forwards; }
+.price-flash.flash-up { color: #16a34a; background: rgba(22, 163, 74, 0.16); }
+.price-flash.flash-down { color: #dc2626; background: rgba(220, 38, 38, 0.14); }
+@keyframes flash-fade { 0% { opacity: 1; } 100% { opacity: 1; background: transparent; } }
+
+/* ---- v8.4: AI Arena orb (CellGemma page as visual reference only) ---- */
+.ai-orb-wrap { display: flex; flex-direction: column; align-items: center; margin: 12px 0 4px; }
+.ai-orb { width: 200px; height: 200px; max-width: 60vw; }
+.ai-orb .orb-ring { fill: none; stroke: #2dd4bf; stroke-width: 1.5; opacity: 0.35; transform-origin: 100px 100px; animation: orb-pulse 3s ease-in-out infinite; }
+.ai-orb .orb-ring-2 { animation-delay: 0.6s; }
+.ai-orb .orb-ring-3 { animation-delay: 1.2s; }
+@keyframes orb-pulse { 0%, 100% { transform: scale(1); opacity: 0.35; } 50% { transform: scale(1.06); opacity: 0.6; } }
+.ai-orb .orb-rays line { stroke: #2dd4bf; stroke-width: 1; opacity: 0.35; }
+.ai-orb .orb-nodes circle { fill: #2dd4bf; animation: orb-node 2.4s ease-in-out infinite; }
+.ai-orb .orb-nodes circle:nth-child(2) { animation-delay: 0.4s; }
+.ai-orb .orb-nodes circle:nth-child(3) { animation-delay: 0.8s; }
+.ai-orb .orb-nodes circle:nth-child(4) { animation-delay: 1.2s; }
+.ai-orb .orb-nodes circle:nth-child(5) { animation-delay: 1.6s; }
+.ai-orb .orb-nodes circle:nth-child(6) { animation-delay: 2s; }
+@keyframes orb-node { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
+.ai-orb .orb-core { fill: #0f766e; stroke: #2dd4bf; stroke-width: 2; }
+.ai-orb .orb-eye { fill: #ecfeff; }
+.ai-orb .orb-smile { stroke: #ecfeff; stroke-width: 2; stroke-linecap: round; }
+.ai-orb .orb-burst-ring { fill: none; stroke: #f59e0b; stroke-width: 2; opacity: 0; transform-origin: 100px 100px; }
+.ai-orb.orb-burst .orb-burst-ring { animation: orb-burst 1.2s ease-out forwards; }
+.ai-orb.orb-burst .orb-core { animation: orb-core-flash 1.2s ease-out; }
+@keyframes orb-burst { 0% { transform: scale(0.6); opacity: 0.9; } 100% { transform: scale(2.1); opacity: 0; } }
+@keyframes orb-core-flash { 0%, 100% { fill: #0f766e; } 30% { fill: #f59e0b; } }
+.orb-caption { text-align: center; max-width: 520px; }
+
+/* ---- v8.4: Squeezes scan sweep (radar) while a scan runs ---- */
+.scan-sweep { position: relative; height: 56px; margin: 8px 0; border: 1px solid var(--hatch-widget-border, #243447); border-radius: 10px; overflow: hidden; background: radial-gradient(circle at 50% 50%, rgba(45, 212, 191, 0.12), transparent 70%); }
+.scan-sweep .sweep-beam { position: absolute; left: 50%; top: 50%; width: 50%; height: 2px; background: linear-gradient(90deg, rgba(45, 212, 191, 0.9), transparent); transform-origin: left center; animation: sweep-spin 2s linear infinite; }
+@keyframes sweep-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.scan-sweep .sweep-dot { position: absolute; width: 8px; height: 8px; border-radius: 50%; background: #2dd4bf; animation: sweep-blink 1.6s ease-in-out infinite; }
+.scan-sweep .sweep-dot-1 { left: 22%; top: 30%; }
+.scan-sweep .sweep-dot-2 { left: 68%; top: 55%; animation-delay: 0.5s; }
+.scan-sweep .sweep-dot-3 { left: 45%; top: 70%; animation-delay: 1s; }
+@keyframes sweep-blink { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
