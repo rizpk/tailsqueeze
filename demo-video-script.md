@@ -1,4 +1,4 @@
-# Demo video script — TailSqueeze v5 (≤ 3:00, one take per section)
+# Demo video script — TailSqueeze v7 (≤ 3:00, one take per section)
 
 Record the live deployed app (not localhost) in a real browser, **dark
 obsidian theme (default)** — the dark terminal look is the point; the
@@ -18,9 +18,13 @@ Show: the header pot pill, the hero balance, the scan funnel counting
 up, the market regime banner (BTC's move today), the 9-checks strip.
 Point at the pot pill, not the numbers. The home is compact now —
 Ready and Coiling cards first, the cooling-off coins behind a
-"Show cooling off" expander, so the page is two scrolls, not ten.
+"Show cooling off" expander. When a scan finishes, it says so in
+plain words — how many scanned, how many cards, how many Ready —
+so a re-scan that finds nothing new is visible, not silent.
 Tap the freshness line once: it opens a panel saying when each feed
-was last updated, so a stale feed never passes as live.
+was last updated, so a stale feed never passes as live. The footer
+shows the version — v7 — so what you're watching is checkable
+against the repo.
 
 ## 0:20–0:55 — The checks + the chart (show the strip, then the chart)
 > "Each check is one guard — and every one is a button. Tap Squeeze
@@ -48,15 +52,16 @@ active" — instead of a silent re-entry).
 ## 0:55–1:25 — A card + AI Mode: one tap, five trades (with sound + toasts)
 > "A card leads with the plain-English outcome — the tightest quiet
 > spell in twenty-eight days, one dollar risked for a two-dollar
-> target on a hundred-dollar play pot. The exact entry, stop and
-> target are right on the card, and this bar is the payoff: drag
-> across it and it shows you what you lose if you're wrong and what
-> you make if you're right, before you tap anything. And this meter
+> target on a hundred-dollar play pot. Tap the card and the detail
+> page shows the exact entry, stop and target, and this bar is the
+> payoff: drag across it and it shows you what you lose if you're
+> wrong and what you make if you're right, before you tap anything. And this meter
 > is the squeeze itself — the band squeezing inward as the coin goes
 > quiet."
 
-Show: a Ready card — the compression meter, the Entry/Stop/Target
-boxes, drag the payoff bar from stop to target.
+Show: a Ready card — the compression meter, the payoff bar dragged
+from stop to target — then tap the card to open its detail page
+with the Entry/Stop/Target boxes.
 > "Now the fun part. AI Mode picks the five tightest confirmed
 > breakouts and paper-trades all of them at once — but first it shows
 > you the deal: five dollars at risk, the most you can lose, the most

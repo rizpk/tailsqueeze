@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v6'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v7'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -57,7 +57,7 @@ const state = {
   menu: {},               // arena entry key -> on/off (Strategies menu)
   jupiter: {},             // coinId -> { mint, quote, at, error }
   coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
-  // v6 dashboard — live, labelled feeds. Whale tape rows are REAL trades
+  // v7 dashboard — live, labelled feeds. Whale tape rows are REAL trades
   // from CoinGecko + GeckoTerminal + public exchange tape only; an empty or failed feed shows
   // "paused", never a fabricated row.
   dash: {
@@ -159,17 +159,41 @@ function arenaEntries() {
  *  fee backtest says they pass. Spec entries start OFF until the spec
  *  backtest (results_short_tf_spec.md) says they pass — D starts off
  *  permanently (data-gated). */
+/** One fee-test gate, used by the defaults AND by the Strategies toggle:
+ *  a row passes only when it makes money after fees (total > 0R), with
+ *  profit factor above 1 and at least 30 trades. A null backtest (3m /
+ *  4H "Not backtested yet") never passes. */
+function passesFeeTest(bt) {
+  return !!(bt && bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30);
+}
+/** Can this Arena entry be switched on? Returns { ok, reason } — the
+ *  reason names the failing condition, so a rejected toggle can say why
+ *  the row stays off instead of silently doing nothing. */
+function menuGate(key) {
+  const e = arenaEntries().find((x) => x.key === key);
+  if (!e) return { ok: false, reason: 'Unknown strategy entry — cannot enable' };
+  if (e.spec) {
+    if (e.strategy.dataGated) return { ok: false, reason: 'Data-gated — needs an exchange feed, never traded' };
+    const row = CFG.spec.backtest && CFG.spec.backtest[e.strategy.id] ? CFG.spec.backtest[e.strategy.id][e.interval] : null;
+    if (!row) return { ok: false, reason: 'Not backtested yet — no backtest, cannot enable' };
+    if (!passesFeeTest(row)) return { ok: false, reason: feeVerdict(row) + ' — cannot enable' };
+    return { ok: true, reason: '' };
+  }
+  const bt = (CFG.ai.backtest[e.strategy.id] || {})[e.interval];
+  if (!bt) return { ok: false, reason: 'Not backtested yet — no backtest, cannot enable' };
+  if (!passesFeeTest(bt)) return { ok: false, reason: feeVerdict(bt) + ' — cannot enable' };
+  return { ok: true, reason: '' };
+}
 function menuDefaults() {
   const d = {};
   for (const e of arenaEntries()) {
     if (e.spec) {
       const bt = CFG.spec.backtest && CFG.spec.backtest[e.strategy.id] && CFG.spec.backtest[e.strategy.id][e.interval];
-      d[e.key] = !!(bt && bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30);
+      d[e.key] = passesFeeTest(bt);
       continue;
     }
     const bt = (CFG.ai.backtest[e.strategy.id] || {})[e.interval];
-    const passes = bt && bt.totalR > 0 && bt.pf > 1 && bt.trades >= 30;
-    d[e.key] = !!passes;
+    d[e.key] = passesFeeTest(bt);
   }
   return d;
 }
@@ -311,6 +335,23 @@ function notifyTrade(kind, info) {
   while (box.children.length > 4) box.removeChild(box.firstChild);
 }
 
+/** Generic neutral toast (not a trade): a rejected Strategies toggle,
+ *  a gate reason, any one-line note. Same box and lifetime as the
+ *  trade toasts, so the user sees why something stayed off. */
+function toastNote(title, text) {
+  const box = document.getElementById('toasts');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = 'toast toast-neutral';
+  el.setAttribute('role', 'status');
+  el.innerHTML = `<strong>${esc(title)}</strong><span>${esc(text || '')}</span>` +
+    `<button class="toast-x" aria-label="Dismiss">×</button>`;
+  el.querySelector('.toast-x').addEventListener('click', () => el.remove());
+  box.appendChild(el);
+  setTimeout(() => { if (el.isConnected) el.remove(); }, 8000);
+  while (box.children.length > 4) box.removeChild(box.firstChild);
+}
+
 /* ------------------------------------------------------------------ */
 /* CoinGecko client — queued, cached, key-aware, rate-limit polite     */
 /* ------------------------------------------------------------------ */
@@ -391,7 +432,7 @@ function showFreshnessPanel() {
   const confirmBtn = $('#modal-confirm');
   confirmBtn.textContent = 'Close';
   confirmBtn.onclick = () => closeModal();
-  $('#modal').classList.add('open');
+  openModal();
 }
 
 function cgStatusHtml() {
@@ -1206,7 +1247,7 @@ function showAiConfirm() {
     storeSet('ts_ai_lastrun', state.ai.lastRun);
     render();
   };
-  $('#modal').classList.add('open');
+  openModal();
 }
 
 /** Place the confirmed top picks as paper trades. Returns placed + skipped. */
@@ -1433,7 +1474,7 @@ function resetArena() {
 }
 
 /* ------------------------------------------------------------------ */
-/* v6 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
+/* v7 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
 /* endpoint, so large trades come from Binance public REST (lab coins)  */
 /* and GeckoTerminal pool trades (Solana pools). Both free, no key.     */
 /* A failed poll pauses the feed — it never invents a trade.            */
@@ -1725,7 +1766,7 @@ function checksDrawerHtml(agentId) {
   </div>`;
 }
 
-/** The v6 dashboard: hero balance, 9-checks strip, ticker strip,
+/** The v7 dashboard: hero balance, 9-checks strip, ticker strip,
  *  featured candlestick chart, live paper feed + whale tape. */
 
 /** Market Bias panel (Dec 3): which way are the switched-on strategies
@@ -2643,7 +2684,9 @@ function renderStrategies() {
   <p class="lede">Every strategy, on every interval. Switch any row on or off — the Arena only runs
   what is on. Short intervals (1m / 5m / 15m) were backtested first: most lose to fees, because a
   0.10% round-trip fee is a big slice of a tiny 15-minute stop. Only the rows that passed the fee
-  test start switched on. 1H is the backtest timeframe; 4H is the live CoinGecko scanner.</p>
+  test start switched on. 1H is the backtest timeframe; 4H is the live CoinGecko scanner.
+  A row that failed the fee test, or has no backtest yet, <strong>cannot be switched on</strong> —
+  try it and the app says why it stays off, so a losing strategy can never run live by mistake.</p>
   <p class="muted">Backtests: Binance public candles, 2026-06-05 → 2026-12-02 (180 days, HYPE from Sep 24),
   BTC/ETH/SOL/LINK/HYPE/SUI, 1% risk per trade, 0.05% fee per leg, 1x. Full table in the repo:
   strategy_lab/results_short_tf.md. A row passes when it makes money after fees (total &gt; 0R),
@@ -3243,7 +3286,7 @@ function showTradeModal(coinId, direction) {
     if (!res.ok) alert(res.error);
     else location.hash = '#/trades';
   };
-  $('#modal').classList.add('open');
+  openModal();
 }
 
 function showSettings() {
@@ -3275,13 +3318,79 @@ function showSettings() {
     $('#modal-confirm').textContent = 'Confirm paper trade';
     render();
   };
-  $('#modal').classList.add('open');
+  openModal();
+}
+
+/* v7 (Dec 3): the "Run all best trades" dialog ran past the bottom of the
+ * screen with no scroll and no visible buttons — the box had no max-height
+ * and the page behind it could not be scrolled. Every dialog in the app
+ * (freshness, AI confirm, paper trade, Settings) shares this one modal,
+ * so one central open/close fixes all four: the box is capped at 85vh
+ * (styles.css), the body scrolls on its own, the buttons are pinned at
+ * the bottom, the page behind is locked while open, focus goes into the
+ * dialog body (arrow keys / Page Down / End scroll it), Esc closes it,
+ * and Tab is trapped inside the dialog. */
+let modalReturnFocus = null;
+
+function openModal() {
+  const modal = $('#modal');
+  if (!modal.classList.contains('open')) modalReturnFocus = document.activeElement;
+  modal.classList.add('open');
+  document.body.style.overflow = 'hidden'; // page behind cannot scroll — the dialog body scrolls instead
+  const body = $('#modal-body');
+  body.scrollTop = 0;
+  body.focus(); // keyboard focus inside the dialog: arrows / Page Down / End scroll the body
 }
 
 function closeModal() {
   $('#modal').classList.remove('open');
+  document.body.style.overflow = '';
   $('#modal-confirm').textContent = 'Confirm paper trade';
+  if (modalReturnFocus && modalReturnFocus.focus) modalReturnFocus.focus();
+  modalReturnFocus = null;
 }
+
+/** Focus trap + Esc, while the modal is open. Registered once.
+ * v7: arrow keys / Page Down / End are handled explicitly here — a
+ * focused scrollable div does NOT scroll on arrow keys in every
+ * browser (verified: headless Chromium leaves scrollTop at 0), so the
+ * dialog scrolls by hand instead of relying on the default. Controls
+ * that use the keys themselves (inputs, selects) are left alone. */
+function modalKeyHandler(e) {
+  const modal = $('#modal');
+  if (!modal || !modal.classList.contains('open')) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeModal(); return; }
+  if (e.key === 'Tab') {
+    const focusable = [...modal.querySelectorAll(
+      'button:not([disabled]), input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'
+    )].filter((el) => el.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0], last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    return;
+  }
+  if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End'].includes(e.key)) {
+    const ae = document.activeElement;
+    const tag = ae && ae.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (!modal.contains(ae)) return;
+    const body = $('#modal-body');
+    if (!body || body.scrollHeight <= body.clientHeight) return;
+    e.preventDefault();
+    if (e.key === 'Home') body.scrollTop = 0;
+    else if (e.key === 'End') body.scrollTop = body.scrollHeight;
+    else if (e.key === 'PageDown') body.scrollTop += body.clientHeight;
+    else if (e.key === 'PageUp') body.scrollTop -= body.clientHeight;
+    else if (e.key === 'ArrowDown') body.scrollTop += 40;
+    else if (e.key === 'ArrowUp') body.scrollTop -= 40;
+  }
+}
+document.addEventListener('keydown', modalKeyHandler);
+/** Clicking the dimmed backdrop (not the box) closes the dialog. */
+document.addEventListener('click', (e) => {
+  if (e.target && e.target.id === 'modal') closeModal();
+});
 
 /* ------------------------------------------------------------------ */
 /* router + events                                                     */
@@ -3328,7 +3437,7 @@ function render() {
 }
 
 document.addEventListener('click', async (e) => {
-  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn');
+  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-run-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn');
   if (!t) return;
   // v5: every clickable does something visible. A card body opens the
   // coin detail (the payoff bar is for scrubbing, not navigating);
@@ -3413,13 +3522,35 @@ document.addEventListener('click', async (e) => {
     render();
   } else if (t.id === 'ai-run-btn') showAiConfirm();
   else if (t.id === 'settings-btn') showSettings();
-  else if (t.id === 'modal-close') closeModal();
+  else if (t.id === 'modal-close' || t.id === 'modal-x') closeModal();
 });
 document.addEventListener('change', (e) => {
   const t = e.target.closest('[data-menu-toggle]');
   if (!t) return;
-  state.menu[t.dataset.menuToggle] = t.checked;
+  const key = t.dataset.menuToggle;
+  // v7 (Dec 3): the toggle did nothing visible — state was saved but the
+  // page never re-rendered, so the On/Off label, the "N strategies
+  // active" header and the Arena never moved, and a re-render (live
+  // poll, next scan) made the click look like it never happened.
+  // Turning a row ON is also gated: a row that failed the fee test, or
+  // has no backtest yet, stays Off and says why — the Arena must never
+  // run a losing strategy because a checkbox was clicked. Turning OFF
+  // is always allowed.
+  if (t.checked) {
+    const gate = menuGate(key);
+    if (!gate.ok) {
+      t.checked = false; // stays Off
+      const entry = arenaEntries().find((x) => x.key === key);
+      const label = entry ? entry.strategy.name + ' ' + entry.interval : key;
+      toastNote('Not enabled — ' + label, gate.reason);
+      return;
+    }
+  }
+  state.menu[key] = t.checked;
   saveMenu();
+  render(); // label, header count and Arena update immediately
+  const again = document.querySelector(`[data-menu-toggle="${CSS.escape(key)}"]`);
+  if (again) again.focus(); // keep keyboard focus on the row just toggled
 });
 document.addEventListener('click', (e) => {
   if (e.target.id === 'clear-cache') {
@@ -3443,7 +3574,7 @@ async function init() {
   if (state.ai.enabled) arenaSignalCheck();
   runStockScan();
   setInterval(refreshPrices, CFG.scan.priceRefreshMs);
-  // v6 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
+  // v7 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
   // and a 1-second session clock that updates in place, no re-render.
   pollWhaleTape();
   setInterval(pollWhaleTape, CFG.whaleTape.pollMs);

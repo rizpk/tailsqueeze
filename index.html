@@ -52,13 +52,16 @@
   Paper trading only — no real money, no leverage, no financial advice. The backtest behind this app is
   shown honestly on the <a href="#/proof">Proof</a> page, caveats included.</p>
   <p>Built for the Long Tail hackathon (CoinGecko API × Superteam, Solana), 1–15 Dec 2026.</p>
-  <p class="muted">TailSqueeze v6 · built 2026-12-03 — the version is shown here so the live site can be checked against the repo.</p>
+  <p class="muted">TailSqueeze v7 · built 2026-12-03 — the version is shown here so the live site can be checked against the repo.</p>
 </footer>
 
 <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal-box">
-    <h2 id="modal-title">Confirm</h2>
-    <div id="modal-body"></div>
+    <div class="modal-head">
+      <h2 id="modal-title">Confirm</h2>
+      <button type="button" class="modal-x" id="modal-x" aria-label="Close dialog">×</button>
+    </div>
+    <div id="modal-body" tabindex="0" aria-label="Dialog content — scroll with arrow keys, Page Down or mouse wheel"></div>
     <div class="modal-actions">
       <button class="btn btn-ghost" id="modal-close">Cancel</button>
       <button class="btn btn-primary" id="modal-confirm">Confirm paper trade</button>

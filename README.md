@@ -521,13 +521,50 @@ previous summary is now carried across). Verified locally: node tests
 (`TS_AUDIT_BASE=file://…`), new `tests/v6-smoke.py` 10/10 in real
 Chromium (stubbed transport). Full list in STATUS.md.
 
+## v7 — Dec 3 modal fix + Strategies toggle fix (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
+
+Two bugs Riz reported from the live v6 site, both fixed in the one shared
+modal / one shared toggle handler:
+
+1. **"Run all best trades" dialog had no scroll and no visible buttons**
+   (Dec 3, 16:55 PKT, screenshot). The dialog box had no max-height and
+   no scroll, so a tall confirm dialog ran past the bottom of the screen
+   and Confirm/Cancel sat below the fold; arrow keys and mouse drag did
+   not scroll it either. Fix, applied to the one modal every dialog in
+   the app shares (AI confirm, paper trade, freshness, Settings): box
+   capped at 85vh, body scrolls on its own (`overflow-y: auto`), action
+   buttons pinned at the bottom by the flex layout + `position: sticky`,
+   visible × in the header, page behind locked while open, focus goes
+   into the dialog body, Esc closes, Tab is trapped inside, and arrow
+   keys / Page Down / End scroll the body by an explicit key handler
+   (a focused scrollable div does NOT scroll on arrow keys in headless
+   Chromium — verified with a minimal page — so the app scrolls by hand
+   instead of relying on the default). Trade math and copy unchanged.
+2. **Strategies checkboxes did nothing** (Dec 3, 16:58 PKT, screenshot).
+   The change handler saved the new state but never re-rendered, so the
+   On/Off label, the "N strategies active" header and the Arena never
+   moved. Fix: the handler now re-renders (label, header count and Arena
+   update immediately, focus returns to the row), and turning a row ON is
+   gated by one shared `menuGate()` / `passesFeeTest()` — a row that
+   failed the fee test, or has no backtest yet (3m/4H), stays Off and a
+   toast says why ("Failed the fee test — loses after fees (−3273.8R) —
+   cannot enable"). Turning OFF is always free. Only Bollinger 1H
+   (+39.2R, PF 1.13) can be toggled on. Verified locally: node tests
+   6/6 (review2 22/22), `tests/live-audit.py` 43/43 against the local
+   tree, new `tests/v7-smoke.py` 36/36 in real Chromium (stubbed
+   transport) at 1366×768 and 390×844, `tests/v6-smoke.py` 10/10.
+   Test note: the stub answers the xstocks category call with an empty
+   list, so the Stocks scan cannot re-analyse crypto coins and wipe the
+   seeded Ready state (a stub artifact, not an app bug — in production
+   the category call returns real xstocks).
+
 ## Colour scheme (v4 — dark obsidian by default, light toggle)
 
 ## Files
 
 ```
 index.html            shell + nav (5 core items + More drawer) + theme boot (obsidian default)
-app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v6 dashboard + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
+app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v7 dashboard + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
 squeeze.js            pure engine: Bollinger squeeze + freshFlags + largeTrades/funnel/whale stats + spec A–D (Keltner, VWAP, liquidity filter) + risk engine + confirmed-breakout/stop-floor/cooldown/BTC-filter/correlation/friction/arenaRecommend/biasVerdict (Node + browser)
 config.js             endpoints, thresholds, no secrets; agents, whale tape, high-winrate numbers, spec fees/slippage/risk, sound + whale max-visible
 styles.css            Dark obsidian (default) + light terminal toggle; compression meter, payoff bar, checks strip/drawer, bias panel, stagger, pot pill
