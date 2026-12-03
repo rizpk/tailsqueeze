@@ -5,7 +5,7 @@ and checks for the v5 markers. Run any time; it is EXPECTED to FAIL
 against the live site until Riz pushes v8 (the live site is still
 the v2 tree after the Dec 3 rebase took the wrong side — see STATUS.md).
 Usage: python3 tests/live-audit.py
-Exit 0 = live matches the local v8 tree. Exit 1 = live is behind.
+Exit 0 = live matches the local v8.4 tree. Exit 1 = live is behind.
 """
 import os
 import sys
@@ -37,7 +37,8 @@ MARKERS = [
     ("win-count recommendation", "app.js", "arenaRecommend", True),
     # v6 markers (Dec 3 live-audit fixes)
     ("version in footer", "index.html", "TailSqueeze v8", True),
-    ("v8.1 header in app.js", "app.js", "v8.1 dashboard", True),
+    ("v8.4 header in app.js", "app.js", "v8.4 diagnosis", True),
+    ("no old v8.2 header left", "app.js", "v8.2 dashboard", False),
     ("no old v8 header left", "app.js", "v8 dashboard", False),
     ("no v7 header left", "app.js", "v7 dashboard", False),
     ("no v6 header left", "app.js", "v6 dashboard", False),
@@ -70,7 +71,7 @@ MARKERS = [
     ("coin can live on both tabs", "app.js", "function inTab(c, tab)", True),
     ("no single-tab filter left", "app.js", "co.tab === tab", False),
     # v8 markers (Dec 3 Portfolio tab is home + v7 follow-ups)
-    ("APP_VERSION is v8.1", "app.js", "APP_VERSION = 'v8.1'", True),
+    ("APP_VERSION is v8.4", "app.js", "APP_VERSION = 'v8.4'", True),
     ("Portfolio is the home route", "app.js", "state.lastTab = 'portfolio'", True),
     ("Squeezes has its own route", "app.js", "hash === '#/squeezes'", True),
     ("Portfolio nav is first", "index.html", '<a href="#/">Portfolio</a>', True),
@@ -85,7 +86,7 @@ MARKERS = [
     ("P&L labelled estimated", "app.js", "Estimated", True),
     ("P&L window stated", "app.js", "last ${pnl.window} transactions", True),
     ("Arena freshness line", "app.js", "function arenaFreshnessHtml", True),
-    ("price refresh is 30s", "config.js", "priceRefreshMs: 30 * 1000", True),
+    ("price refresh is 12s", "config.js", "priceRefreshMs: 12 * 1000", True),
     ("no v7 version left", "index.html", "TailSqueeze v7", False),
     # v8.1 markers (Dec 3 RPC 403 fix — api.mainnet-beta 403s Riz's
     # browser; app now falls back across 3 public endpoints)
@@ -101,6 +102,54 @@ MARKERS = [
     ("no direct RPC fetch left in holder check", "app.js", "method: 'getTokenLargestAccounts', params: [mint],", False),
     ("endpoint shown in freshness line", "app.js", "via ${esc(pf.rpcEndpoint)}", True),
     ("no v8 footer left", "index.html", "TailSqueeze v8 ·", False),
+    # v8.2 markers (Dec 3 — phpflux relay first: all 3 direct RPC
+    # endpoints 403 in Riz's browser; the relay calls the RPC
+    # server-side, no token because it can only read public data)
+    ("relay URL in config", "config.js", "solanaRelay: 'https://phpflux.com/solana-rpc.php'", True),
+    ("relay first in endpoint list", "config.js", "'https://phpflux.com/solana-rpc.php',", True),
+    ("relay label for freshness line", "app.js", "if (host.includes('phpflux')) return 'relay';", True),
+    ("all-endpoints error counts relay + direct", "app.js", "relay + direct", True),
+    ("footer shows v8.4", "index.html", "TailSqueeze v8.4 · built 2026-12-03", True),
+    ("no v8.2 footer left", "index.html", "TailSqueeze v8.2 ·", False),
+    # v8.3 markers (Dec 3 — Helius API key support: Riz's own free key,
+    # pasted in Settings, stored in this browser only, tried FIRST)
+    ("Helius base URL in config", "config.js", "heliusRpcBase: 'https://mainnet.helius-rpc.com/'", True),
+    ("Helius key in settings defaults", "app.js", "heliusKey: ''", True),
+    ("Helius key validator", "app.js", "function validateHeliusKey", True),
+    ("Helius validation is one getBalance call", "app.js", "method: 'getBalance', params: ['11111111111111111111111111111111']", True),
+    ("Helius key saved only after validation", "app.js", "Key works — saved in this browser", True),
+    ("Helius Forget key button", "app.js", 'id="helius-forget-btn"', True),
+    ("Helius free-tier note in Settings", "app.js", "Free tier: 1M credits/month, no card", True),
+    ("Helius dashboard link in Settings", "app.js", "https://dashboard.helius.dev", True),
+    ("Helius URL builder", "app.js", "function heliusRpcUrl", True),
+    ("Helius first in RPC order", "app.js", "list.unshift(helius)", True),
+    ("Helius label for freshness line", "app.js", "if (host.includes('helius')) return 'helius';", True),
+    ("all-endpoints error names helius chain", "app.js", "helius + relay + direct", True),
+    ("no v8.3 APP_VERSION left", "app.js", "APP_VERSION = 'v8.3'", False),
+    ("no v8.1 footer left", "index.html", "TailSqueeze v8.1 ·", False),
+    ("no v8.3 footer left", "index.html", "TailSqueeze v8.3 ·", False),
+    # v8.4 markers (Dec 3 — P&L chronology fix: Riz's wallet scan worked
+    # but P&L stayed blank; live diagnosis on 200 sigs: 151 no token
+    # delta, 34 single-token trades; sells were processed before buys
+    # and unpaced tx calls 429'd silently. Plus 12s Arena flash + orb)
+    ("P&L window is 500 signatures", "config.js", "pnlMaxSignatures: 500", True),
+    ("P&L tx pacing", "config.js", "pnlTxDelayMs: 150", True),
+    ("P&L tx retries", "config.js", "pnlTxRetries: 3", True),
+    ("P&L processed oldest-first", "app.js", "OLDEST FIRST", True),
+    ("P&L per-token avg buy column", "app.js", "Avg buy", True),
+    ("P&L per-token first buy column", "app.js", "First buy", True),
+    ("P&L per-token last sell column", "app.js", "Last sell", True),
+    ("P&L no-buy reason names earliest date", "app.js", "No buys in the scanned window — earliest transaction scanned", True),
+    ("P&L realised formula stated", "app.js", "Realised = (sell price", True),
+    ("Arena refresh is 12s", "config.js", "priceRefreshMs: 12 * 1000", True),
+    ("Arena freshness says 12 seconds", "app.js", "refreshes every 12 seconds", True),
+    ("price flash helper", "app.js", "function flashNowHtml", True),
+    ("price flash green/red classes", "styles.css", ".price-flash.flash-up", True),
+    ("Arena orb", "app.js", "function arenaOrbHtml", True),
+    ("Arena orb burst on execution", "app.js", "state.aiOrbBurst = nowMs()", True),
+    ("scan sweep while scanning", "app.js", "scan-sweep", True),
+    ("CellGemma is visual reference only, not integrated", "app.js", "CellGemma itself is a", True),
+    ("no 30-second Arena refresh left", "app.js", "refreshes every 30 seconds", False),
 ]
 
 

@@ -121,7 +121,10 @@ async def main():
 
         async def route_handler(route):
             url = route.request.url
-            if "api.mainnet-beta.solana.com" in url:
+            # v8.4: the app tries the phpflux relay FIRST (then mainnet-beta),
+            # so both hosts must be stubbed or every call pays a slow
+            # real-network failure in this VM's Chromium before falling through.
+            if "api.mainnet-beta.solana.com" in url or "phpflux.com/solana-rpc.php" in url:
                 try:
                     body = json.loads(route.request.post_data or "{}")
                 except Exception:
@@ -139,9 +142,12 @@ async def main():
                             "tokenAmount": {"uiAmount": 500000, "decimals": 5}}}}}},
                     ]}))
                 elif method == "getSignaturesForAddress":
-                    # Real shape: result IS the array (not {value: [...]}).
+                    # Real shape: result IS the array (not {value: [...]}),
+                    # NEWEST first — the sell (Apr 5) is listed before the
+                    # buy (Apr 3). v8.4 processes oldest-first, so the
+                    # realised P&L still comes out +$0.73.
                     await route.fulfill(json=rpc_result(
-                        [{"signature": "sig-buy"}, {"signature": "sig-sell"}]))
+                        [{"signature": "sig-sell"}, {"signature": "sig-buy"}]))
                 elif method == "getTransaction":
                     sig = params[0] if params else ""
                     await route.fulfill(json=rpc_result(TXS.get(sig)))
@@ -245,7 +251,7 @@ async def main():
 
         # --- 5. P&L labelled Estimated, window shown -------------------
         await page.wait_for_function(
-            "() => document.body.innerText.includes('last 200 transactions')",
+            "() => document.body.innerText.includes('last 500 transactions')",
             timeout=15000)
         # P&L numbers arrive with the history walk, after the holdings:
         # wait for the realised figure itself, not just the section.
@@ -254,8 +260,8 @@ async def main():
             timeout=15000)
         body = await page.locator("body").inner_text()
         check("P&L labelled Estimated", "Estimated" in body)
-        check("P&L window stated (last 200 transactions)",
-              "last 200 transactions" in body)
+        check("P&L window stated (last 500 transactions)",
+              "last 500 transactions" in body)
         check("P&L method stated (average-cost)",
               "average-cost" in body)
         check("realised P&L +$0.73 on stubbed history", "+$0.73" in body)
@@ -288,11 +294,11 @@ async def main():
         await page.wait_for_selector("[data-arena-freshness]", timeout=15000)
         fresh = await page.locator("[data-arena-freshness]").inner_text()
         check("Arena shows a last-updated line", "last updated" in fresh.lower(), fresh)
-        check("Arena says it refreshes every 30 seconds",
-              "30 seconds" in fresh, fresh)
+        check("Arena says it refreshes every 12 seconds",
+              "12 seconds" in fresh, fresh)
         refresh_ms = await page.evaluate(
             "() => window.TailSqueezeConfig.scan.priceRefreshMs")
-        check("price refresh interval is 30s", refresh_ms == 30000, refresh_ms)
+        check("price refresh interval is 12s", refresh_ms == 12000, refresh_ms)
         await page.evaluate(
             "() => { state.arenaRefresh = { at: Date.now(), ok: false, stale: true }; render(); }")
         fresh2 = await page.locator("[data-arena-freshness]").inner_text()
