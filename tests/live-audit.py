@@ -5,7 +5,7 @@ and checks for the v5 markers. Run any time; it is EXPECTED to FAIL
 against the live site until Riz pushes v8 (the live site is still
 the v2 tree after the Dec 3 rebase took the wrong side — see STATUS.md).
 Usage: python3 tests/live-audit.py
-Exit 0 = live matches the local v8.4 tree. Exit 1 = live is behind.
+Exit 0 = live matches the local v8.5 tree. Exit 1 = live is behind.
 """
 import os
 import sys
@@ -71,7 +71,7 @@ MARKERS = [
     ("coin can live on both tabs", "app.js", "function inTab(c, tab)", True),
     ("no single-tab filter left", "app.js", "co.tab === tab", False),
     # v8 markers (Dec 3 Portfolio tab is home + v7 follow-ups)
-    ("APP_VERSION is v8.4", "app.js", "APP_VERSION = 'v8.4'", True),
+    ("APP_VERSION is v8.5", "app.js", "APP_VERSION = 'v8.5'", True),
     ("Portfolio is the home route", "app.js", "state.lastTab = 'portfolio'", True),
     ("Squeezes has its own route", "app.js", "hash === '#/squeezes'", True),
     ("Portfolio nav is first", "index.html", '<a href="#/">Portfolio</a>', True),
@@ -109,7 +109,7 @@ MARKERS = [
     ("relay first in endpoint list", "config.js", "'https://phpflux.com/solana-rpc.php',", True),
     ("relay label for freshness line", "app.js", "if (host.includes('phpflux')) return 'relay';", True),
     ("all-endpoints error counts relay + direct", "app.js", "relay + direct", True),
-    ("footer shows v8.4", "index.html", "TailSqueeze v8.4 · built 2026-12-03", True),
+    ("footer shows v8.5", "index.html", "TailSqueeze v8.5 · built 2026-12-03", True),
     ("no v8.2 footer left", "index.html", "TailSqueeze v8.2 ·", False),
     # v8.3 markers (Dec 3 — Helius API key support: Riz's own free key,
     # pasted in Settings, stored in this browser only, tried FIRST)
@@ -150,6 +150,23 @@ MARKERS = [
     ("scan sweep while scanning", "app.js", "scan-sweep", True),
     ("CellGemma is visual reference only, not integrated", "app.js", "CellGemma itself is a", True),
     ("no 30-second Arena refresh left", "app.js", "refreshes every 30 seconds", False),
+    # v8.5 markers (Dec 3 — Riz's screenshots: holdings list is a long
+    # scroll, P&L is dull + too much scroll; whale tape to $100K+)
+    ("no v8.4 APP_VERSION left", "app.js", "APP_VERSION = 'v8.4'", False),
+    ("no v8.4 footer left", "index.html", "TailSqueeze v8.4 ·", False),
+    ("holdings top-10 slice", "app.js", "pf.holdings.slice(0, 10)", True),
+    ("holdings scroll box", "styles.css", ".scroll-box { max-height: 320px", True),
+    ("holdings Show all toggle", "app.js", 'id="portfolio-holdings-toggle"', True),
+    ("P&L chart canvas", "app.js", 'id="pnl-chart"', True),
+    ("P&L chart painter", "app.js", "function drawPnlChart", True),
+    ("P&L best/worst token stats", "app.js", "Best token", True),
+    ("P&L table top-5 collapse", "app.js", 'id="portfolio-pnl-toggle"', True),
+    ("at-a-glance P&L total stat", "app.js", "P&amp;L total (estimated)", True),
+    ("sticky tab nav", "styles.css", "position: sticky; top: 0; z-index: 50", True),
+    ("whale tape min is $100K", "config.js", "largeTradeMinUsd: 100000", True),
+    ("whale tape header says $100K+", "app.js", "Whale tape — $100K+ trades", True),
+    ("whale tape empty state is $100K+", "app.js", "No $100K+ trades in this window yet", True),
+    ("no $1,000 whale threshold left", "app.js", "Only trades of $1,000+ are shown", False),
 ]
 
 
