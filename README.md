@@ -522,6 +522,10 @@ previous summary is now carried across). Verified locally: node tests
 (`TS_AUDIT_BASE=file://…`), new `tests/v6-smoke.py` 10/10 in real
 Chromium (stubbed transport). Full list in STATUS.md.
 
+## v8.1 — Dec 3: Solana RPC 403 fallback (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
+
+Riz got a "Solana RPC 403 error" connecting/pasting a wallet on the live site: `api.mainnet-beta.solana.com` 403s some browsers/regions behind Cloudflare bot protection (the VM gets a 200). The app now tries three public endpoints in order — mainnet-beta, `solana-rpc.publicnode.com`, `rpc.ankr.com/solana` — with an ~8s timeout each, shared by every RPC call (portfolio holdings, P&L history, Fresh holder checks). Only after all three fail does it error, naming the failure ("Solana RPC blocked on all 3 public endpoints (403) — try again, or use the demo wallet"). The Portfolio freshness line shows which endpoint answered ("via publicnode"), and cached holdings stay up labelled Stale when a refresh fails. `tests/live-audit.py` 74/74, new `tests/v81-smoke.py` 6/6 + 6/6 + 7/7 across its three RPC modes, v8-smoke 31/31 regression.
+
 ## v8 — Dec 3: Portfolio tab is home (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
 
 Portfolio is the first tab now (Riz, Dec 3 19:12 PKT — its total value + ring + largest holdings is the

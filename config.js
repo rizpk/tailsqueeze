@@ -97,7 +97,17 @@ window.TailSqueezeConfig = {
     // Poll, filter by USD volume, label the source. Never fabricate a row.
     tradesPath: (poolAddress) => `/networks/solana/pools/${poolAddress}/trades`,
   },
+  // Solana RPC endpoints (v8.1, Dec 3): api.mainnet-beta 403s some
+  // browsers/regions behind Cloudflare bot protection, so the app tries
+  // each public endpoint in order and uses the first that answers.
+  // No key on any of them. solanaRpc stays as the first endpoint.
   solanaRpc: 'https://api.mainnet-beta.solana.com',
+  solanaRpcEndpoints: [
+    'https://api.mainnet-beta.solana.com',
+    'https://solana-rpc.publicnode.com',
+    'https://rpc.ankr.com/solana',
+  ],
+  solanaRpcTimeoutMs: 8000, // per endpoint, before trying the next one
 
   // Live dashboard (v6) — large-trade / whale tape feeds.
   // CoinGecko Pro has NO per-trade endpoint, so large trades come from

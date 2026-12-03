@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.1'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -57,7 +57,7 @@ const state = {
   menu: {},               // arena entry key -> on/off (Strategies menu)
   jupiter: {},             // coinId -> { mint, quote, at, error }
   coinDetail: {},          // coinId -> /coins/{id} detail (for Solana mint)
-  // v8 dashboard — live, labelled feeds. Whale tape rows are REAL trades
+  // v8.1 dashboard — live, labelled feeds. Whale tape rows are REAL trades
   // from CoinGecko + GeckoTerminal + public exchange tape only; an empty or failed feed shows
   // "paused", never a fabricated row.
   dash: {
@@ -740,17 +740,59 @@ function validateSolanaAddress(addr) {
   return { ok: true, address: a };
 }
 
+// v8.1 — Solana RPC with multi-endpoint fallback (Dec 3: Riz got a
+// 403 from api.mainnet-beta.solana.com in his browser — it 403s some
+// regions behind Cloudflare bot protection, while the VM gets a 200).
+// Tries each public endpoint in order with a short timeout; only throws
+// after ALL endpoints fail, and the error names what happened instead
+// of a bare status code. Every RPC call in the app goes through here
+// (portfolio holdings, P&L history, Fresh holder checks) so the
+// fallback is shared, not duplicated. lastRpcEndpointLabel records
+// which endpoint answered, shown in the Portfolio freshness line.
+let lastRpcEndpointLabel = '';
+function rpcEndpointLabel(url) {
+  const host = (() => { try { return new URL(url).hostname; } catch (_) { return url; } })();
+  if (host.includes('mainnet-beta')) return 'mainnet-beta';
+  if (host.includes('publicnode')) return 'publicnode';
+  if (host.includes('ankr')) return 'ankr';
+  return host;
+}
+function solanaRpcEndpoints() {
+  const list = CFG.solanaRpcEndpoints && CFG.solanaRpcEndpoints.length
+    ? CFG.solanaRpcEndpoints : [CFG.solanaRpc];
+  return list;
+}
 async function solanaRpcCall(method, params) {
-  const res = await fetch(CFG.solanaRpc, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-  if (res.status === 429) throw new Error('Solana public RPC is rate-limiting (429) — try again in a minute.');
-  if (!res.ok) throw new Error('Solana RPC error ' + res.status);
-  const d = await res.json();
-  if (d.error) throw new Error('Solana RPC: ' + (d.error.message || 'unknown error'));
-  return d.result;
+  const endpoints = solanaRpcEndpoints();
+  const timeoutMs = CFG.solanaRpcTimeoutMs || 8000;
+  let lastStatus = null;
+  let lastKind = 'network error';
+  for (const url of endpoints) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) { lastStatus = res.status; lastKind = 'HTTP ' + res.status; continue; }
+      const d = await res.json();
+      if (d.error) throw new Error('Solana RPC: ' + (d.error.message || 'unknown error'));
+      lastRpcEndpointLabel = rpcEndpointLabel(url);
+      return d.result;
+    } catch (err) {
+      clearTimeout(timer);
+      if (err && err.message && err.message.startsWith('Solana RPC: ')) throw err;
+      lastKind = (err && err.name === 'AbortError') ? 'timed out' : 'network error';
+      // fall through to the next endpoint
+    }
+  }
+  const n = endpoints.length;
+  const what = lastStatus != null ? String(lastStatus) : lastKind;
+  throw new Error(`Solana RPC blocked on all ${n} public endpoints (${what}) — try again, or use the demo wallet.`);
 }
 
 /** GeckoTerminal token_price, batched 30 mints per call. Returns
@@ -792,6 +834,7 @@ function portfolioCacheKey(address) { return 'ts_portfolio_' + address; }
 
 function applyPortfolioData(data, freshness) {
   const pf = state.portfolio;
+  pf.rpcEndpoint = data.rpcEndpoint || lastRpcEndpointLabel || pf.rpcEndpoint || '';
   pf.holdings = data.holdings;
   pf.totalUsd = data.totalUsd;
   pf.solUsd = data.solUsd;
@@ -923,6 +966,7 @@ async function fetchPortfolioLive(address) {
     holdings, totalUsd, solUsd: solPrice != null ? solValue : 0,
     tokenCount: tokens.length, unpriced,
     chg24h: chgDen > 0 ? chgNum / chgDen : null, at: nowMs(),
+    rpcEndpoint: lastRpcEndpointLabel,
   };
 }
 
@@ -1055,7 +1099,7 @@ function forgetPortfolio() {
   state.portfolio = {
     address: null, source: null, demo: false, holdings: [], totalUsd: null,
     solUsd: 0, tokenCount: 0, unpriced: 0, chg24h: null, at: 0,
-    freshness: 'none', error: '', loading: false, pnl: null, pnlProgress: '',
+    freshness: 'none', error: '', loading: false, pnl: null, pnlProgress: '', rpcEndpoint: '',
   };
   state.portfolioDraft = '';
   try { localStorage.removeItem('ts_portfolio_addr'); } catch (_) { /* private mode */ }
@@ -1163,6 +1207,7 @@ function renderPortfolio() {
     : pf.freshness === 'stale' ? '<span class="badge badge-stale">Stale — last refresh failed, showing last good data</span>'
     : '';
   const updated = pf.at ? new Date(pf.at).toLocaleTimeString('en-GB') : '—';
+  const via = pf.rpcEndpoint ? ` · via ${esc(pf.rpcEndpoint)}` : '';
   const chg = pf.chg24h != null ? `<span class="${pf.chg24h >= 0 ? 'win' : 'lose'}">${pf.chg24h >= 0 ? '+' : ''}${pf.chg24h.toFixed(2)}% in 24h</span>` : '<span class="muted">24h change unavailable</span>';
   const rows = pf.holdings.map((h) => {
     const pct = total > 0 && h.valueUsd != null ? ((h.valueUsd / total) * 100).toFixed(1) + '%' : '—';
@@ -1177,7 +1222,7 @@ function renderPortfolio() {
   ${pf.demo ? '<p><span class="badge badge-snap">Sample portfolio — demo data, not a real wallet</span></p>' : ''}
   <p class="muted">Wallet: <strong>${pf.demo ? 'Sample demo wallet' : esc(truncAddr(pf.address))}</strong>
     ${pf.demo ? '' : `· <a href="https://solscan.io/account/${esc(pf.address)}" target="_blank" rel="noopener">Verify on Solscan ↗</a>`}
-    · ${freshLabel} Last updated: ${updated}</p>
+    · ${freshLabel} Last updated: ${updated}${via}</p>
   ${pf.error ? `<p class="pf-error">${esc(pf.error)}</p>` : ''}
   <div class="stats">
     <div class="stat"><span>Total value</span><strong>$${total.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></div>
@@ -1415,17 +1460,8 @@ async function geckoToken(mint) {
 }
 
 async function rpcTop10Share(mint, supply) {
-  const res = await fetch(CFG.solanaRpc, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      jsonrpc: '2.0', id: 1,
-      method: 'getTokenLargestAccounts', params: [mint],
-    }),
-  });
-  if (!res.ok) throw new Error('Solana RPC ' + res.status);
-  const d = await res.json();
-  const vals = (d.result && d.result.value) || [];
+  // Shares solanaRpcCall's multi-endpoint fallback (v8.1).
+  const vals = (await solanaRpcCall('getTokenLargestAccounts', [mint])) || [];
   if (!vals.length || !supply) return null;
   const top10 = vals.slice(0, 10).reduce((s, v) => s + (v.uiAmount || 0), 0);
   return (top10 / supply) * 100;
@@ -2019,7 +2055,7 @@ function resetArena() {
 }
 
 /* ------------------------------------------------------------------ */
-/* v8 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
+/* v8.1 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
 /* endpoint, so large trades come from Binance public REST (lab coins)  */
 /* and GeckoTerminal pool trades (Solana pools). Both free, no key.     */
 /* A failed poll pauses the feed — it never invents a trade.            */
@@ -2311,7 +2347,7 @@ function checksDrawerHtml(agentId) {
   </div>`;
 }
 
-/** The v8 dashboard: hero balance, 9-checks strip, ticker strip,
+/** The v8.1 dashboard: hero balance, 9-checks strip, ticker strip,
  *  featured candlestick chart, live paper feed + whale tape. */
 
 /** Market Bias panel (Dec 3): which way are the switched-on strategies
@@ -4176,7 +4212,7 @@ async function init() {
   if (state.ai.enabled) arenaSignalCheck();
   runStockScan();
   setInterval(refreshPrices, CFG.scan.priceRefreshMs);
-  // v8 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
+  // v8.1 dashboard: whale tape (CoinGecko + GeckoTerminal + public exchange tape, real trades only)
   // and a 1-second session clock that updates in place, no re-render.
   pollWhaleTape();
   setInterval(pollWhaleTape, CFG.whaleTape.pollMs);
