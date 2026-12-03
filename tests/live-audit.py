@@ -7,10 +7,13 @@ the v2 tree after the Dec 3 rebase took the wrong side — see STATUS.md).
 Usage: python3 tests/live-audit.py
 Exit 0 = live matches the local v5 tree. Exit 1 = live is behind.
 """
+import os
 import sys
 import urllib.request
 
-BASE = "https://rizpk.github.io/tailsqueeze/"
+# Default: the PUBLIC live site. For a local check before pushing:
+#   TS_AUDIT_BASE=file:///home/hatch/workspace/long-tail-tailsqueeze/ python3 tests/live-audit.py
+BASE = os.environ.get("TS_AUDIT_BASE", "https://rizpk.github.io/tailsqueeze/")
 FILES = ["index.html", "app.js", "squeeze.js", "config.js", "styles.css"]
 
 # (name, file, needle, must_be_present)
@@ -32,6 +35,19 @@ MARKERS = [
     ("freshness panel", "app.js", "showFreshnessPanel", True),
     ("Strategies Live matrix", "app.js", "Strategies Live", True),
     ("win-count recommendation", "app.js", "arenaRecommend", True),
+    # v6 markers (Dec 3 live-audit fixes)
+    ("version in footer", "index.html", "TailSqueeze v6", True),
+    ("v6 header in app.js", "app.js", "v6 dashboard", True),
+    ("no v3 header left", "app.js", "v3 dashboard", False),
+    ("scan summary on finish", "app.js", "scanSummaryLine", True),
+    ("freshness refresh on scan finish", "app.js", "finishScan(state.scan", True),
+    ("freshness typo fixed", "app.js", "updated ${esc(age)} ago", False),
+    ("single display price", "app.js", "displayPrice(c)", True),
+    ("blocked list shared with funnel", "app.js", "blockedItems(tab)", True),
+    ("fee verdict names the reason", "app.js", "breaks even (PF", True),
+    ("honest empty-grid message", "app.js", "Scan finished — 0 Ready right now", True),
+    ("coin can live on both tabs", "app.js", "function inTab(c, tab)", True),
+    ("no single-tab filter left", "app.js", "co.tab === tab", False),
 ]
 
 
