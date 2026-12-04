@@ -5,7 +5,7 @@ and checks for the v5 markers. Run any time; it is EXPECTED to FAIL
 against the live site until Riz pushes v8 (the live site is still
 the v2 tree after the Dec 3 rebase took the wrong side — see STATUS.md).
 Usage: python3 tests/live-audit.py
-Exit 0 = live matches the local v8.8 tree. Exit 1 = live is behind.
+Exit 0 = live matches the local v8.9 tree. Exit 1 = live is behind.
 """
 import os
 import sys
@@ -103,7 +103,38 @@ MARKERS = [
     ("relay first in endpoint list", "config.js", "'https://phpflux.com/solana-rpc.php',", True),
     ("relay label for freshness line", "app.js", "if (host.includes('phpflux')) return 'relay';", True),
     ("all-endpoints error counts relay + direct", "app.js", "relay + direct", True),
-    ("footer shows v8.8", "index.html", "TailSqueeze v8.8 · built 2026-12-04", True),
+    ("footer shows v8.9", "index.html", "TailSqueeze v8.9 · built 2026-12-04", True),
+    ("no v8.8 footer left", "index.html", "TailSqueeze v8.8 ·", False),
+    # v8.9 markers (Dec 4 — Riz: (1) the war room no longer cycles
+    # stages on a 2s timer — each stage lights up ONLY when its real
+    # step runs; (2) pot $10,000 / risk 10% = $1,000 per trade;
+    # (3) pot + risk% changeable in Settings, pot change with open
+    # trades warns first and only applies on a confirming second Save)
+    ("APP_VERSION is v8.9", "app.js", "APP_VERSION = 'v8.9'", True),
+    ("war event driver", "app.js", "function warEvent", True),
+    ("war active stage helper", "app.js", "function warActiveStage", True),
+    ("war status line", "app.js", "function warStatusHtml", True),
+    ("war idle line", "app.js", "Waiting for the next scan — stages light up when their real step runs", True),
+    ("no timed hand-off cycle", "app.js", "state.war.stageIdx = (state.war.stageIdx + 1)", False),
+    ("scanner event at scan start", "app.js", "warEvent('scanner'", True),
+    ("filter event at scan finish", "app.js", "warEvent('filter'", True),
+    ("signal event on Ready", "app.js", "warEvent('signal'", True),
+    ("trader event on open", "app.js", "warEvent('trader'", True),
+    ("risk event on refresh", "app.js", "warEvent('risk'", True),
+    ("log event on close", "app.js", "warEvent('log'", True),
+    ("burst CSS", "styles.css", ".wr-burst", True),
+    ("paper pot default 10000", "config.js", "potStartUsd: 10000", True),
+    ("paper risk default 1000", "config.js", "riskPerTradeUsd: 1000", True),
+    ("no $100 pot default left", "config.js", "potStartUsd: 100,", False),
+    ("no $1 risk default left", "config.js", "riskPerTradeUsd: 1,", False),
+    ("Settings pot field", "app.js", 'id="paperpot"', True),
+    ("Settings risk field", "app.js", 'id="riskpct"', True),
+    ("pot-change warning", "app.js", "Changing the pot closes the paper session — open trades will be cleared", True),
+    ("migration marker", "app.js", "sizing: 'v8.9'", True),
+    ("no old $1 risk copy", "app.js", "$1 risk", False),
+    ("no old $100 pot copy", "app.js", "$100 pot", False),
+    ("no old $100 play pot copy", "app.js", "$100 play pot", False),
+    ("no timed cycle copy", "app.js", "handing off every 2 seconds", False),
     ("no v8.7 footer left", "index.html", "TailSqueeze v8.7 ·", False),
     ("no v8.6 footer left", "index.html", "TailSqueeze v8.6 ·", False),
     # v8.7 markers (Dec 4 — Riz's live v8.5 screenshot: 491/500 txs
@@ -138,7 +169,7 @@ MARKERS = [
     ("no portfolio renderer left", "app.js", "renderPortfolio", False),
     ("no invented 30W/17L", "app.js", "30W", False),
     ("no invented +64.8%", "app.js", "+64.8%", False),
-    ("APP_VERSION is v8.8", "app.js", "APP_VERSION = 'v8.8'", True),
+    ("no v8.8 APP_VERSION left (v8.8 block)", "app.js", "APP_VERSION = 'v8.8'", False),
     ("auto-run persisted", "app.js", "ts_ai_autorun", True),
     ("AI status line", "app.js", 'data-ai-status', True),
     ("AI status names last run", "app.js", "Last run ${new Date(last.at)", True),
