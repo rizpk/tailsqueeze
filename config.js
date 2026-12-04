@@ -34,14 +34,6 @@ window.TailSqueezeConfig = {
     quoteSolLamports: 100000000, // 0.1 SOL preview quote
   },
 
-  solana: {
-    cluster: 'mainnet-beta',
-    // Phantom connect: @solana/wallet-adapter (PhantomWalletAdapter) via
-    // esm.sh dynamic import, with window.solana injected-provider fallback.
-    walletAdapterEsm:
-      'https://esm.sh/@solana/wallet-adapter-wallets@0.19.32?bundle-deps',
-  },
-
   scan: {
     topByVolume: 25,
     trendingMax: 5,
@@ -57,22 +49,6 @@ window.TailSqueezeConfig = {
   // Holdings: public Solana RPC (keyless). Prices: GeckoTerminal
   // token_price (30 mints/call, keyless) + CoinGecko simple/price for
   // SOL as a fallback. P&L is an ESTIMATE from the last N signatures
-  // (average-cost, SOL spent valued at today's SOL price — see app.js).
-  portfolio: {
-    pnlMaxSignatures: 500, // v8.4: history window for the estimated P&L (was 200 — buys for current holdings fell outside it)
-    pnlTxDelayMs: 150, // v8.4: pacing between getTransaction calls — unpaced bursts 429 the RPC and silently dropped txs
-    pnlTxRetries: 3, // v8.4: retries per transaction on 429/5xx before it counts as skipped
-    priceCacheTtlMs: 5 * 60 * 1000, // holdings + prices cache: 5 min
-    tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
-    geckoTokenPrice: 'https://api.geckoterminal.com/api/v2/simple/networks/solana/token_price',
-    geckoTokenInfo: 'https://api.geckoterminal.com/api/v2/networks/solana/tokens',
-    // Known mints, so the big names never depend on a metadata fetch.
-    knownTokens: {
-      'So11111111111111111111111111111111111111112': { symbol: 'SOL', name: 'Solana' },
-      'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v': { symbol: 'USDC', name: 'USD Coin' },
-      'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB': { symbol: 'USDT', name: 'Tether USD' },
-    },
-  },
 
   // Tab 2 — Stocks: tokenised US stocks on Solana (BackedFi xStocks).
   // Same squeeze engine, same card format, different universe.
@@ -99,14 +75,6 @@ window.TailSqueezeConfig = {
     // Poll, filter by USD volume, label the source. Never fabricate a row.
     tradesPath: (poolAddress) => `/networks/solana/pools/${poolAddress}/trades`,
   },
-  // v8.3 — Helius (optional, user's own free key, pasted in Settings).
-  // The key is NEVER in this file: it lives in the browser's
-  // localStorage only (ts_settings.heliusKey) and is sent only to
-  // Helius as the RPC query parameter (?api-key=...). When a key is
-  // saved, Helius is tried FIRST (see solanaRpcEndpoints in app.js),
-  // then the relay, then the direct endpoints. Free tier: 1M
-  // credits/month, no card — dashboard.helius.dev.
-  heliusRpcBase: 'https://mainnet.helius-rpc.com/',
   // Solana RPC endpoints (v8.2, Dec 3): the phpflux relay is FIRST —
   // api.mainnet-beta 403s some browsers/regions behind Cloudflare bot
   // protection, publicnode blocks getTokenAccountsByOwner and Ankr
@@ -115,9 +83,7 @@ window.TailSqueezeConfig = {
   // ~/workspace/solana-relay/README.md) calls the RPC server-side
   // where it answers 200. If the relay is not live yet (404 / non-JSON)
   // the app falls through to the direct endpoints silently.
-  // No key on any endpoint below. solanaRpc stays as the first direct one.
-  // v8.3: when the user saves a Helius key in Settings, Helius goes
-  // FIRST, ahead of this list (app.js solanaRpcEndpoints).
+  // No key on any endpoint below. The relay goes first (app.js solanaRpcEndpoints).
   solanaRelay: 'https://phpflux.com/solana-rpc.php',
   solanaRpc: 'https://api.mainnet-beta.solana.com',
   solanaRpcEndpoints: [

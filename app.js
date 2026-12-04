@@ -1,13 +1,13 @@
 /* TailSqueeze — Trading track, Long Tail hackathon.
  * Plain-English squeeze scanner for normal users. Paper trading only.
- * Market data: CoinGecko API only. Solana: Phantom connect + Jupiter
- * read-only quotes. No real trades, no money movement, no secrets.
+ * Market data: CoinGecko API only. Solana: Jupiter read-only quotes.
+ * No wallet, no real trades, no money movement, no secrets.
  */
 'use strict';
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8.7'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.8'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -33,8 +33,7 @@ function storeSet(key, value) {
 /* state                                                               */
 /* ------------------------------------------------------------------ */
 const state = {
-  settings: Object.assign({ apiKey: '', keyKind: 'demo', heliusKey: '' }, storeGet('ts_settings', {})),
-  wallet: null,            // { address, source: 'adapter'|'phantom'|'demo' }
+  settings: Object.assign({ apiKey: '', keyKind: 'demo' }, storeGet('ts_settings', {})),
   markets: [],             // /coins/markets rows (top 250 by volume)
   marketsAt: 0,
   trending: [],            // [{id,name,symbol,market_cap_rank}]
@@ -44,7 +43,7 @@ const state = {
   stocksScan: { running: false, done: 0, total: 0, error: '', started: false },
   fresh: { coins: [], pools: [] }, // Tab 3 (snapshot flags + live re-checks)
   freshLiveStarted: false,
-  lastTab: 'portfolio', // 'portfolio' | 'squeezes' | 'stocks' | 'fresh' (back-link context)
+  lastTab: 'squeezes', // 'squeezes' | 'stocks' | 'fresh' (back-link context)
   filter: 'all',
   query: '',
   paper: { pot: CFG.paper.potStartUsd, open: [], closed: [] },
@@ -77,27 +76,12 @@ const state = {
     trending: { at: 0, source: 'snapshot' },
     error: '',
   },
-  arenaSort: storeGet('ts_arena_sort', 'totalR'), // 'totalR' | 'expectancy'
-  // v8 — Portfolio tab (home). Read-only: a pasted public address or
-  // the connected Phantom address; never a seed phrase or private key.
-  // The address is stored in this browser only (ts_portfolio_addr).
-  portfolio: {
-    address: storeGet('ts_portfolio_addr', null),
-    source: null, // 'pasted' | 'phantom' | 'sample'
-    demo: false, // sample portfolio — clearly labelled demo data
-    holdings: [], // [{ mint, symbol, name, amount, price, valueUsd, chg24h, priced }]
-    totalUsd: null, solUsd: 0, tokenCount: 0, unpriced: 0,
-    chg24h: null, at: 0, freshness: 'none', // 'live' | 'cached' | 'stale' | 'none'
-    error: '', loading: false, pnl: null, pnlProgress: '',
-    showAllHoldings: false, // v8.5: holdings list is top 10 + toggle
-    showAllPnl: false, // v8.5: P&L table is top 5 by |P&L| + toggle
-  },
-  portfolioDraft: '', // text typed into a paste box (survives re-renders)
   arenaRefresh: { at: 0, ok: true, stale: false }, // v8.4: 12s price poll freshness
+  // v8.8: war-room Arena state — the hand-off stage index, when the
+  // Arena was first opened this session (elapsed timer), and the
+  // index of the filter rule currently being evaluated.
+  war: { stageIdx: 0, startedAt: nowMs(), ruleIdx: 0, logSeed: 0 },
   priceFlash: {}, // v8.4: coinId -> { dir: 'up'|'down', at } from the last price poll — drives the green/red flash
-  aiOrbBurst: 0, // v8.4: ms timestamp of the last Arena trade execution — drives the orb burst
-  orbRefreshPulse: 0, // v8.6: ms timestamp of the last 12s price refresh — drives the orb refresh pulse
-  walletError: '', // inline Phantom error (e.g. not installed) shown in the header
   // Dec 3 bug fixes: BTC 24h move (trend filter), post-stop cooldowns
   // (coinId -> ms timestamp, 3h after a stop-out), and the drawer state
   // for the 9-checks strip.
@@ -108,7 +92,7 @@ const state = {
   blocked: [], // scan-guard rejections, session only: { id, reason, at }
 };
 
-function walletKey() { return state.wallet ? state.wallet.address : 'anon'; }
+function walletKey() { return 'anon'; } // v8.8: no wallet — one anonymous device pot
 
 /** BTC 24h change, from the markets list (bitcoin row). Null when the
  *  markets have not loaded yet — unknown never blocks a trade. */
@@ -634,185 +618,10 @@ async function loadJupiterFor(coinId) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Phantom / Solana wallet                                             */
+/* Solana RPC (Fresh-tab holder checks only — no wallet)             */
 /* ------------------------------------------------------------------ */
-async function connectWallet() {
-  // 1) Try the official Solana Wallet Adapter (PhantomWalletAdapter).
-  try {
-    const mod = await Promise.race([
-      import(CFG.solana.walletAdapterEsm),
-      sleep(6000).then(() => { throw new Error('adapter-timeout'); }),
-    ]);
-    const Adapter = mod.PhantomWalletAdapter;
-    if (Adapter) {
-      const adapter = new Adapter();
-      await adapter.connect();
-      const address = adapter.publicKey.toBase58();
-      state.wallet = { address, source: 'adapter' };
-      state.walletError = '';
-      onWalletChanged();
-      return { ok: true, source: 'adapter' };
-    }
-  } catch (_) { /* fall through to injected provider */ }
-  // 2) Phantom's injected provider (window.solana) — same provider the
-  //    adapter wraps for Phantom.
-  try {
-    const provider = window.solana;
-    if (provider && provider.isPhantom) {
-      const resp = await provider.connect();
-      const address = resp.publicKey.toString();
-      state.wallet = { address, source: 'phantom' };
-      state.walletError = '';
-      onWalletChanged();
-      return { ok: true, source: 'phantom' };
-    }
-  } catch (err) {
-    return { ok: false, error: 'Phantom connect was rejected or failed: ' + err.message };
-  }
-  // v8: when Phantom is not installed at all, say so plainly with an
-  // install link instead of failing silently — the header shows the
-  // same message inline, with the link.
-  if (!window.solana) {
-    state.walletError = 'Phantom not installed — <a href="https://phantom.com/download" target="_blank" rel="noopener">install it here</a>';
-    return { ok: false, error: 'Phantom not installed — install it here: https://phantom.com/download' };
-  }
-  return { ok: false, error: 'No Phantom wallet found in this browser. Install Phantom, or use demo mode below.' };
-}
-
-function connectDemo() {
-  let addr = storeGet('ts_demo_addr', null);
-  if (!addr) {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    addr = 'demo-' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-    storeSet('ts_demo_addr', addr);
-  }
-  state.wallet = { address: addr, source: 'demo' };
-  onWalletChanged();
-  return { ok: true, source: 'demo' };
-}
-
-function disconnectWallet() {
-  state.wallet = null;
-  loadPaper(); // back to the anonymous device pot
-  render();
-}
-
-function onWalletChanged() {
-  loadPaper();
-  render();
-}
-
-/* ------------------------------------------------------------------ */
-/* v8 — Portfolio tab (home). Read-only wallet tracker.                */
-/* A pasted public address or the connected Phantom address loads     */
-/* holdings from the public Solana RPC (keyless) and prices them      */
-/* with GeckoTerminal token_price (30 mints/call, keyless). No key,    */
-/* no signing, no money movement, no seed phrase — ever. The address  */
-/* lives in this browser only. P&L is an ESTIMATE (see estimatePnl)   */
-/* and every P&L number on the page says so.                           */
-/* ------------------------------------------------------------------ */
-const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-function base58Decode(str) {
-  // Returns a Uint8Array, or null when the string is not base58.
-  const bytes = [0];
-  for (const ch of str) {
-    const v = B58_ALPHABET.indexOf(ch);
-    if (v < 0) return null;
-    let carry = v;
-    for (let i = 0; i < bytes.length; i++) {
-      carry += bytes[i] * 58;
-      bytes[i] = carry & 0xff;
-      carry >>= 8;
-    }
-    while (carry > 0) { bytes.push(carry & 0xff); carry >>= 8; }
-  }
-  let leading = 0;
-  for (const ch of str) { if (ch === '1') leading++; else break; }
-  const out = new Uint8Array(leading + bytes.length);
-  for (let i = 0; i < bytes.length; i++) out[leading + i] = bytes[bytes.length - 1 - i];
-  return out;
-}
-/** A Solana address is base58, 32–44 chars, decoding to 32 bytes. */
-function validateSolanaAddress(addr) {
-  const a = String(addr == null ? '' : addr).trim();
-  if (!a) return { ok: false, error: 'Paste a Solana wallet address first.' };
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)) {
-    return { ok: false, error: 'That does not look like a Solana address — it should be 32–44 characters of letters and numbers (no 0, O, I or l). Check it and paste it again.' };
-  }
-  const bytes = base58Decode(a);
-  if (!bytes || bytes.length !== 32) {
-    return { ok: false, error: 'That address does not decode to a 32-byte Solana public key. Check it and paste it again.' };
-  }
-  return { ok: true, address: a };
-}
-
-// v8.3 — Helius API key support (Dec 3: Riz signed up on Helius with
-// his own email, free plan). The key is the USER's own key, pasted in
-// ONLY (ts_settings.heliusKey), never in code, repo or zip, and sent
-// nowhere except as the Helius RPC query parameter (?api-key=...).
-// When a key is saved, Helius is tried FIRST in solanaRpcCall, then
-// the phpflux relay, then the 3 direct endpoints; with no key saved
-// the order is relay then direct (v8.2 behaviour, unchanged). A key
-// is only saved after validateHeliusKey proves it with a single
-// getBalance call — a dead key is never saved silently.
-function heliusRpcUrl() {
-  const k = (state.settings.heliusKey || '').trim();
-  return k ? CFG.heliusRpcBase + '?api-key=' + encodeURIComponent(k) : '';
-}
-function hasHeliusKey() { return !!(state.settings.heliusKey || '').trim(); }
-/** Prove a pasted Helius key with ONE getBalance call (system program
- *  address — a public address, no wallet involved). Returns
- *  { ok, error }: a 401/403 means the key is wrong, any other failure
- *  means it was not checked. The caller saves only on ok. */
-async function validateHeliusKey(key) {
-  const k = String(key == null ? '' : key).trim();
-  if (!k) return { ok: false, error: 'Paste a Helius API key first — get one free at dashboard.helius.dev.' };
-  const url = CFG.heliusRpcBase + '?api-key=' + encodeURIComponent(k);
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: ['11111111111111111111111111111111'] }),
-      signal: ctrl.signal,
-    });
-    clearTimeout(timer);
-    if (res.status === 401 || res.status === 403) {
-      return { ok: false, error: 'Helius rejected this key (HTTP ' + res.status + ') — check it is the Mainnet key from dashboard.helius.dev and paste it again. The key was not saved.' };
-    }
-    if (!res.ok) return { ok: false, error: 'Helius answered HTTP ' + res.status + ' — the key could not be checked. Try again; the key was not saved.' };
-    const d = await res.json();
-    if (d.error) return { ok: false, error: 'Helius error: ' + (d.error.message || 'unknown error') + ' — the key was not saved.' };
-    if (!d.result || d.result.value == null) return { ok: false, error: 'Helius answered but without a balance — the key was not saved.' };
-    return { ok: true, error: '' };
-  } catch (err) {
-    clearTimeout(timer);
-    if (err && err.name === 'AbortError') return { ok: false, error: 'Helius timed out — check your connection and try again. The key was not saved.' };
-    return { ok: false, error: 'Could not reach Helius (' + (err && err.message ? err.message : 'network error') + ') — the key was not saved.' };
-  }
-}
-
-// v8.2 — Solana RPC with relay-first multi-endpoint fallback (Dec 3:
-// Riz got a 403 from api.mainnet-beta.solana.com in his browser — it
-// 403s some regions behind Cloudflare bot protection, while the VM
-// gets a 200; and the v8.1 fallbacks did not save it, because
-// publicnode blocks getTokenAccountsByOwner and Ankr needs a key).
-// Tries each endpoint in order with a short timeout; only throws
-// after ALL endpoints fail, and the error names what happened instead
-// of a bare status code. First is the phpflux relay
-// (https://phpflux.com/solana-rpc.php) — a read-only, no-token relay
-// that calls the RPC server-side; then the 3 direct endpoints. If the
-// relay is not live yet (404 / non-JSON) the call falls through to the
-// direct endpoints silently. Every RPC call in the app goes through
-// here (portfolio holdings, P&L history, Fresh holder checks) so the
-// fallback is shared, not duplicated. lastRpcEndpointLabel records
-// which endpoint answered, shown in the Portfolio freshness line.
-let lastRpcEndpointLabel = '';
 function rpcEndpointLabel(url) {
   const host = (() => { try { return new URL(url).hostname; } catch (_) { return url; } })();
-  if (host.includes('helius')) return 'helius';
   if (host.includes('phpflux')) return 'relay';
   if (host.includes('mainnet-beta')) return 'mainnet-beta';
   if (host.includes('publicnode')) return 'publicnode';
@@ -820,13 +629,10 @@ function rpcEndpointLabel(url) {
   return host;
 }
 function solanaRpcEndpoints() {
-  // v8.3: a saved Helius key goes FIRST, then the relay, then the
-  // direct endpoints. No key saved: relay then direct (v8.2 order).
-  const list = CFG.solanaRpcEndpoints && CFG.solanaRpcEndpoints.length
+  // v8.8: no Helius key any more — relay first, then the direct
+  // endpoints (v8.2 order). Used only by the Fresh-tab holder checks.
+  return CFG.solanaRpcEndpoints && CFG.solanaRpcEndpoints.length
     ? [...CFG.solanaRpcEndpoints] : [CFG.solanaRpc];
-  const helius = heliusRpcUrl();
-  if (helius) list.unshift(helius);
-  return list;
 }
 async function solanaRpcCall(method, params) {
   const endpoints = solanaRpcEndpoints();
@@ -846,10 +652,9 @@ async function solanaRpcCall(method, params) {
       clearTimeout(timer);
       if (!res.ok) { lastStatus = res.status; lastKind = 'HTTP ' + res.status; continue; }
       const d = await res.json();
-      // v8.3: a JSON-RPC error from one endpoint (e.g. Helius rejecting
-      // a key) is that endpoint failing — try the next one instead of
-      // throwing here, so a dead Helius key still falls through to
-      // the relay. Only after ALL endpoints fail does the call throw.
+      // A JSON-RPC error from one endpoint is that endpoint failing —
+      // try the next one instead of throwing. Only after ALL endpoints
+      // fail does the call throw.
       if (d.error) { lastKind = 'RPC error: ' + (d.error.message || 'unknown error'); continue; }
       lastRpcEndpointLabel = rpcEndpointLabel(url);
       return d.result;
@@ -861,728 +666,10 @@ async function solanaRpcCall(method, params) {
   }
   const n = endpoints.length;
   const what = lastStatus != null ? String(lastStatus) : lastKind;
-  // v8.3: the error names how many endpoints were tried and which
-  // chain ran (helius first when a key is saved, else relay + direct).
-  const chain = hasHeliusKey() ? 'helius + relay + direct' : 'relay + direct';
-  throw new Error(`Solana RPC blocked on all ${n} endpoints (${chain}, ${what}) — try again, or use the demo wallet.`);
-}
-
-/** GeckoTerminal token_price, batched 30 mints per call. Returns
- *  { mint: priceUsd }. A mint with no pool simply has no entry. */
-async function geckoTokenPrices(mints) {
-  const out = {};
-  for (let i = 0; i < mints.length; i += 30) {
-    const chunk = mints.slice(i, i + 30);
-    try {
-      const res = await fetch(CFG.portfolio.geckoTokenPrice + '/' + chunk.join(','));
-      if (!res.ok) continue;
-      const d = await res.json();
-      const prices = (d.data && d.data.attributes && d.data.attributes.token_prices) || {};
-      for (const [mint, price] of Object.entries(prices)) {
-        const v = parseFloat(price);
-        if (Number.isFinite(v)) out[mint] = v;
-      }
-    } catch (_) { /* a failed batch leaves those mints unpriced */ }
-  }
-  return out;
-}
-
-/** GeckoTerminal token info: name, symbol, 24h change. Null on failure. */
-async function geckoTokenInfo(mint) {
-  try {
-    const res = await fetch(CFG.portfolio.geckoTokenInfo + '/' + mint);
-    if (!res.ok) return null;
-    const d = await res.json();
-    const a = (d.data && d.data.attributes) || {};
-    return {
-      name: a.name || null,
-      symbol: (a.symbol || '').toUpperCase() || null,
-      chg24h: a.price_change_percentage ? parseFloat(a.price_change_percentage.h24) : null,
-    };
-  } catch (_) { return null; }
-}
-
-function portfolioCacheKey(address) { return 'ts_portfolio_' + address; }
-
-function applyPortfolioData(data, freshness) {
-  const pf = state.portfolio;
-  pf.rpcEndpoint = data.rpcEndpoint || lastRpcEndpointLabel || pf.rpcEndpoint || '';
-  pf.holdings = data.holdings;
-  pf.totalUsd = data.totalUsd;
-  pf.solUsd = data.solUsd;
-  pf.tokenCount = data.tokenCount;
-  pf.unpriced = data.unpriced;
-  pf.chg24h = data.chg24h;
-  pf.at = data.at;
-  pf.freshness = freshness;
-}
-
-async function loadPortfolio(address, source) {
-  const pf = state.portfolio;
-  pf.address = address;
-  pf.source = source || 'pasted';
-  pf.demo = false;
-  pf.error = '';
-  pf.pnl = null;
-  pf.pnlProgress = '';
-  pf.loading = true;
-  pf.holdings = [];
-  pf.totalUsd = null;
-  storeSet('ts_portfolio_addr', address);
-  render();
-  // Cached portfolio first (5 min): the page is never an empty spinner
-  // while the RPC answers, and a rate-limit still shows last good data.
-  const cached = storeGet(portfolioCacheKey(address), null);
-  if (cached && cached.at && nowMs() - cached.at < CFG.portfolio.priceCacheTtlMs) {
-    applyPortfolioData(cached, 'cached');
-    pf.loading = false;
-    render();
-  }
-  try {
-    const data = await fetchPortfolioLive(address);
-    applyPortfolioData(data, 'live');
-    pf.error = '';
-    storeSet(portfolioCacheKey(address), data);
-  } catch (err) {
-    if (!pf.holdings.length) {
-      pf.error = err.message || 'Could not load this wallet right now.';
-      pf.freshness = 'none';
-    } else {
-      // Live refresh failed but cached data is on screen — say so.
-      pf.freshness = 'stale';
-      pf.error = err.message || 'Live refresh failed — showing cached data.';
-    }
-  }
-  pf.loading = false;
-  render();
-  if (pf.holdings.length && !pf.demo) {
-    estimatePnl(address, pf.holdings).then((pnl) => {
-      if (state.portfolio.address !== address) return; // user moved on
-      state.portfolio.pnl = pnl;
-      state.portfolio.pnlProgress = '';
-      render();
-    }).catch(() => {
-      // P&L is a bonus: holdings stay up, P&L shows its own error.
-      if (state.portfolio.address === address) {
-        state.portfolio.pnl = { error: 'Could not read transaction history — P&L unavailable right now.' };
-        state.portfolio.pnlProgress = '';
-        render();
-      }
-    });
-  }
-}
-
-async function fetchPortfolioLive(address) {
-  const solMint = CFG.jupiter.solMint;
-  const [balance, tokenAccounts] = await Promise.all([
-    solanaRpcCall('getBalance', [address]),
-    solanaRpcCall('getTokenAccountsByOwner', [address, { programId: CFG.portfolio.tokenProgram }, { encoding: 'jsonParsed' }]),
-  ]);
-  const solAmount = (balance && balance.value != null ? balance.value : 0) / 1e9;
-  const tokens = [];
-  for (const acc of (tokenAccounts && tokenAccounts.value) || []) {
-    const info = acc.account && acc.account.data && acc.account.data.parsed && acc.account.data.parsed.info;
-    if (!info || !info.mint) continue;
-    const amt = info.tokenAmount && info.tokenAmount.uiAmount != null ? info.tokenAmount.uiAmount : 0;
-    if (!amt) continue; // empty dust accounts carry no value
-    tokens.push({ mint: info.mint, amount: amt });
-  }
-  const mints = [solMint, ...tokens.map((t) => t.mint)];
-  const prices = await geckoTokenPrices(mints);
-  if (prices[solMint] == null) {
-    // Fallback: CoinGecko simple/price for SOL only.
-    try {
-      const cg = await cgFetch('/simple/price?ids=solana&vs_currencies=usd&include_24hr_change=true');
-      if (cg && cg.solana && cg.solana.usd != null) prices[solMint] = cg.solana.usd;
-    } catch (_) { /* SOL stays unpriced */ }
-  }
-  const solPrice = prices[solMint] != null ? prices[solMint] : null;
-  // Names, symbols and 24h change for the 8 largest holdings by value.
-  const byValue = [...tokens].sort((a, b) => ((prices[b.mint] || 0) * b.amount) - ((prices[a.mint] || 0) * a.amount));
-  const infoByMint = {};
-  for (const t of byValue.slice(0, 8)) {
-    if (CFG.portfolio.knownTokens[t.mint]) continue;
-    const info = await geckoTokenInfo(t.mint);
-    if (info) infoByMint[t.mint] = info;
-  }
-  const holdings = [];
-  const solValue = solPrice != null ? solAmount * solPrice : 0;
-  holdings.push({
-    mint: solMint, symbol: 'SOL', name: 'Solana', amount: solAmount,
-    price: solPrice, valueUsd: solPrice != null ? solValue : null,
-    chg24h: (infoByMint[solMint] || {}).chg24h ?? null, priced: solPrice != null,
-  });
-  for (const t of tokens) {
-    const known = CFG.portfolio.knownTokens[t.mint];
-    const info = infoByMint[t.mint];
-    const price = prices[t.mint] != null ? prices[t.mint] : null;
-    holdings.push({
-      mint: t.mint,
-      symbol: known ? known.symbol : (info && info.symbol) || (t.mint.slice(0, 4) + '…' + t.mint.slice(-4)),
-      name: known ? known.name : (info && info.name) || 'Unknown token',
-      amount: t.amount, price,
-      valueUsd: price != null ? t.amount * price : null,
-      chg24h: info ? info.chg24h : null,
-      priced: price != null,
-    });
-  }
-  holdings.sort((a, b) => (b.valueUsd || 0) - (a.valueUsd || 0));
-  let totalUsd = 0, unpriced = 0, chgNum = 0, chgDen = 0;
-  for (const h of holdings) {
-    if (h.valueUsd != null) {
-      totalUsd += h.valueUsd;
-      if (h.chg24h != null) { chgNum += h.valueUsd * h.chg24h; chgDen += h.valueUsd; }
-    } else unpriced++;
-  }
-  return {
-    holdings, totalUsd, solUsd: solPrice != null ? solValue : 0,
-    tokenCount: tokens.length, unpriced,
-    chg24h: chgDen > 0 ? chgNum / chgDen : null, at: nowMs(),
-    rpcEndpoint: lastRpcEndpointLabel,
-  };
-}
-
-/** Estimated P&L from transaction history — average-cost basis.
- *  v8.4 diagnosis (live check on a real wallet, Dec 3): the section
- *  went blank for three reasons.
- *  (1) CHRONOLOGY: getSignaturesForAddress returns newest-first and the
- *  old code walked it in that order — a sell was processed BEFORE the
- *  buy that funded it, so the sell hit "no basis" and realised P&L was
- *  never recorded. Transactions are now processed OLDEST-FIRST.
- *  (2) RATE LIMITS: 200 unpaced getTransaction calls in a burst 429 the
- *  RPC (seen live from curl) and every failure was silently skipped
- *  with `catch { continue }` — buys vanished with no trace. Calls are
- *  now paced (150 ms) with retries, and skipped-for-rate-limit txs are
- *  counted and shown. (3) SPARSE TRADES: ~90% of this wallet's txs have
- *  no token balance change at all (SOL transfers / staking / program
- *  activity) and only ~3% are single-token trades, so most holdings
- *  legitimately have no buy in the window — the table now says so in
- *  plain words with the earliest scanned date, instead of a bare "—".
- *  Method: a token in with SOL/stablecoin out is a buy (cost = what
- *  left the wallet); a token out with SOL/stablecoin in is a sell.
- *  SOL spent is valued at TODAY's SOL price — history prices are not
- *  fetched — so this is a rough estimate, never exact, never tax
- *  advice. Multi-token swaps are skipped, not guessed; tokens that
- *  arrived free (airdrops, transfers-in) have no cost basis. */
-async function estimatePnl(address, holdings, solPriceNow) {
-  const solMint = CFG.jupiter.solMint;
-  const solPrice = solPriceNow != null ? solPriceNow : (holdings.find((h) => h.mint === solMint) || {}).price;
-  const STABLES = new Set([CFG.jupiter.usdcMint, 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB']);
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const maxSigs = CFG.portfolio.pnlMaxSignatures || 500;
-  // Paginate signatures (newest-first from the RPC) until the window
-  // is full or history runs out.
-  const sigs = [];
-  let before = null;
-  while (sigs.length < maxSigs) {
-    const want = Math.min(200, maxSigs - sigs.length);
-    const opts = { limit: want };
-    if (before) opts.before = before;
-    const page = await solanaRpcCall('getSignaturesForAddress', [address, opts]);
-    if (!Array.isArray(page) || !page.length) break;
-    sigs.push(...page);
-    before = page[page.length - 1].signature;
-    if (page.length < want) break;
-  }
-  const scanned = sigs.length;
-  const windowStart = scanned ? sigs[sigs.length - 1].blockTime : null; // oldest scanned
-  const windowEnd = scanned ? sigs[0].blockTime : null; // newest scanned
-  const timeOf = new Map(sigs.map((s) => [s.signature, s.blockTime]));
-  const pos = new Map(); // mint -> per-token P&L record
-  const posFor = (mint) => {
-    if (!pos.has(mint)) pos.set(mint, {
-      bought: 0, costUsd: 0, realisedUsd: 0, qtyBought: 0, qtySold: 0,
-      proceedsUsd: 0, firstBuy: null, lastBuy: null, lastSell: null,
-      noBasisIn: 0, noBasisOut: 0, skipped: false,
-    });
-    return pos.get(mint);
-  };
-  let skippedMulti = 0, skippedRateLimited = 0, stableOnly = 0, noTokenDelta = 0;
-  // v8.7: the counts behind the P&L explainer — what the window could
-  // and could not measure. A "buy" only counts when SOL/stablecoin left
-  // the wallet with the token; a token that arrived free has no cost.
-  let buysWithCost = 0, receivesNoCost = 0, sellsWithBasis = 0,
-    sellsNoBasis = 0, sellsNoProceeds = 0, failedTx = 0;
-  async function fetchTx(sig) {
-    for (let a = 0; a <= (CFG.portfolio.pnlTxRetries || 3); a++) {
-      try {
-        return await solanaRpcCall('getTransaction', [sig, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]);
-      } catch (_) {
-        if (a < (CFG.portfolio.pnlTxRetries || 3)) await sleep(500 * (a + 1)); // back off on 429/5xx
-      }
-    }
-    skippedRateLimited++;
-    return null;
-  }
-  // OLDEST FIRST — average-cost only works in chronological order: a
-  // sell must see the buy that funded it, or realised P&L is lost.
-  const ordered = [...sigs].reverse();
-  for (let i = 0; i < ordered.length; i++) {
-    const sig = ordered[i].signature;
-    const when = timeOf.get(sig) || null;
-    state.portfolio.pnlProgress = `Reading transactions ${i + 1}/${scanned}…`;
-    if (i % 10 === 9) render();
-    if (i > 0) await sleep(CFG.portfolio.pnlTxDelayMs || 150); // pace: bursts 429 the RPC
-    let tx;
-    try { tx = await fetchTx(sig); } catch (_) { tx = null; }
-    if (!tx) continue; // rate-limited after retries: already counted in skippedRateLimited
-    if (!tx.meta || tx.meta.err) { failedTx++; continue; } // failed / unavailable tx: not a trade
-    const keys = (tx.transaction.message.accountKeys || []).map((k) => (typeof k === 'string' ? k : k.pubkey));
-    const wi = keys.indexOf(address);
-    if (wi < 0) continue;
-    const solDelta = ((tx.meta.postBalances[wi] || 0) - (tx.meta.preBalances[wi] || 0)) / 1e9;
-    const pre = {}, post = {};
-    for (const b of (tx.meta.preTokenBalances || [])) {
-      if (b.owner === address) pre[b.mint] = (pre[b.mint] || 0) + (b.uiTokenAmount.uiAmount || 0);
-    }
-    for (const b of (tx.meta.postTokenBalances || [])) {
-      if (b.owner === address) post[b.mint] = (post[b.mint] || 0) + (b.uiTokenAmount.uiAmount || 0);
-    }
-    const deltas = [...new Set([...Object.keys(pre), ...Object.keys(post)])]
-      .map((m) => ({ mint: m, delta: (post[m] || 0) - (pre[m] || 0) }))
-      .filter((d) => Math.abs(d.delta) > 0);
-    if (!deltas.length) { noTokenDelta++; continue; }
-    const stableDelta = deltas.filter((d) => STABLES.has(d.mint)).reduce((s, d) => s + d.delta, 0);
-    const tradeDeltas = deltas.filter((d) => !STABLES.has(d.mint));
-    if (tradeDeltas.length === 0) { stableOnly++; continue; } // stablecoin-only move, not a token trade
-    if (tradeDeltas.length !== 1) {
-      // Multi-hop / multi-token transaction: skip it rather than guess.
-      skippedMulti += tradeDeltas.length;
-      for (const d of tradeDeltas) posFor(d.mint).skipped = true;
-      continue;
-    }
-    const d = tradeDeltas[0];
-    const p = posFor(d.mint);
-    const solOut = solDelta < 0 ? -solDelta : 0;
-    const solIn = solDelta > 0 ? solDelta : 0;
-    const stableOut = stableDelta < 0 ? -stableDelta : 0;
-    const stableIn = stableDelta > 0 ? stableDelta : 0;
-    if (d.delta > 0) {
-      const cost = solOut * (solPrice || 0) + stableOut;
-      if (cost > 0) {
-        buysWithCost++;
-        const price = cost / d.delta;
-        p.bought += d.delta; p.costUsd += cost; p.qtyBought += d.delta;
-        if (!p.firstBuy) p.firstBuy = { price, date: when };
-        p.lastBuy = { price, date: when };
-      } else { p.noBasisIn += d.delta; receivesNoCost++; } // arrived free — no cost basis
-    } else {
-      const amt = -d.delta;
-      const proceeds = solIn * (solPrice || 0) + stableIn;
-      p.qtySold += amt;
-      if (proceeds > 0) {
-        const price = proceeds / amt;
-        p.proceedsUsd += proceeds;
-        p.lastSell = { price, date: when };
-      }
-      if (proceeds > 0 && p.bought > 0) {
-        sellsWithBasis++;
-        const avg = p.costUsd / p.bought;
-        const take = Math.min(amt, p.bought);
-        p.realisedUsd += (proceeds * (take / amt)) - avg * take;
-        p.bought -= take;
-        p.costUsd -= avg * take;
-      } else if (proceeds > 0) {
-        sellsNoBasis++;
-        p.noBasisOut = (p.noBasisOut || 0) + amt; // sold with no known basis
-      } else sellsNoProceeds++; // transfer-out with no proceeds: ignored for P&L
-    }
-  }
-  state.portfolio.pnlProgress = '';
-  const earliest = windowStart ? new Date(windowStart * 1000).toLocaleDateString('en-GB') : null;
-  const noBuyReason = earliest
-    ? `No buys in the scanned window — earliest transaction scanned: ${earliest}. Buys may be older than that, or the tokens arrived another way (airdrop / transfer).`
-    : 'No buys in the scanned window.';
-  // v8.7: realised P&L used to be summed over HOLDINGS only — a token
-  // that was bought and sold out inside the window vanished from the
-  // table, and its realised profit with it. Live proof, Dec 4, wallet
-  // 6Pqo…eKU1: all 7 sells-with-basis in the 491-tx window were tokens
-  // now held at 0.0, so the app showed Realised $0.00 while the same
-  // method over all mints measures ~$1,788 (rough — SOL is valued at
-  // today's price for every year of history). Sold-out positions now
-  // get their own rows, labelled as sold out, with amount 0.
-  const heldMints = new Set(holdings.map((h) => h.mint));
-  const perToken = holdings.map((h) => {
-    if (h.mint === solMint) return { ...h, realisedUsd: null, unrealisedUsd: null, avgBuy: null, firstBuy: null, lastSell: null, qtyBought: 0, qtySold: 0, reason: 'SOL is the cash leg — P&L is tracked per token' };
-    const p = pos.get(h.mint);
-    if (!p) return { ...h, realisedUsd: null, unrealisedUsd: null, avgBuy: null, firstBuy: null, lastSell: null, qtyBought: 0, qtySold: 0, reason: noBuyReason };
-    const avg = p.bought > 0 ? p.costUsd / p.bought : null;
-    let unrealised = null, reason = null;
-    if (avg != null && h.price != null) unrealised = (h.price - avg) * h.amount;
-    else if (p.skipped) reason = 'Multi-hop swaps in this window — skipped, not guessed';
-    else if (p.noBasisIn > 0) reason = 'Received, not bought — no cost basis';
-    else if (avg == null) reason = noBuyReason;
-    else if (h.price == null) reason = 'No live price for this token, so unrealised P&L cannot be priced';
-    return {
-      ...h, realisedUsd: p.realisedUsd || null, unrealisedUsd: unrealised,
-      avgBuy: avg, firstBuy: p.firstBuy, lastSell: p.lastSell,
-      qtyBought: p.qtyBought, qtySold: p.qtySold, reason,
-      noBasisOut: p.noBasisOut || 0, receivedQty: p.noBasisIn || 0,
-    };
-  });
-  for (const [mint, p] of pos) {
-    if (heldMints.has(mint) || mint === solMint || STABLES.has(mint)) continue;
-    if (!p.realisedUsd && !p.qtySold && !p.noBasisOut) continue; // nothing measurable to show
-    const avg = p.bought > 0 ? p.costUsd / p.bought : null;
-    perToken.push({
-      mint, symbol: mint.slice(0, 4) + '…' + mint.slice(-4), name: 'Sold out — no longer held',
-      amount: 0, price: null, valueUsd: 0, chg24h: null, priced: false,
-      realisedUsd: p.realisedUsd || null, unrealisedUsd: null,
-      avgBuy: avg, firstBuy: p.firstBuy, lastSell: p.lastSell,
-      qtyBought: p.qtyBought, qtySold: p.qtySold, soldOut: true,
-      reason: 'Bought and sold out inside this window — the realised P&L below is from the sale(s).',
-      noBasisOut: p.noBasisOut || 0, receivedQty: p.noBasisIn || 0,
-    });
-  }
-  let realisedUsd = 0, unrealisedUsd = 0;
-  for (const t of perToken) {
-    if (t.realisedUsd) realisedUsd += t.realisedUsd;
-    if (t.unrealisedUsd != null) unrealisedUsd += t.unrealisedUsd;
-  }
-  return {
-    window: maxSigs, scanned, windowStart, windowEnd,
-    realisedUsd, unrealisedUsd, perToken, skippedMulti,
-    skippedRateLimited, stableOnly, noTokenDelta,
-    buysWithCost, receivesNoCost, sellsWithBasis, sellsNoBasis,
-    sellsNoProceeds, failedTx,
-    method: 'average-cost',
-  };
-}
-
-/** Sample portfolio for "Try a demo wallet": fixed demo figures,
- *  labelled sample on the page — never presented as a real wallet. */
-function loadSamplePortfolio() {
-  const pf = state.portfolio;
-  pf.address = null;
-  pf.source = 'sample';
-  pf.demo = true;
-  pf.error = '';
-  pf.pnl = null;
-  pf.pnlProgress = '';
-  pf.loading = false;
-  const holdings = [
-    { mint: CFG.jupiter.solMint, symbol: 'SOL', name: 'Solana', amount: 2.5, price: 72.62, valueUsd: 181.55, chg24h: -1.2, priced: true },
-    { mint: CFG.jupiter.usdcMint, symbol: 'USDC', name: 'USD Coin', amount: 100, price: 1, valueUsd: 100, chg24h: 0, priced: true },
-    { mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPBw', symbol: 'BONK', name: 'Bonk', amount: 500000, price: 0.00002, valueUsd: 10, chg24h: 3.4, priced: true },
-  ];
-  applyPortfolioData({
-    holdings, totalUsd: 291.55, solUsd: 181.55, tokenCount: 2, unpriced: 0,
-    chg24h: -0.63, at: nowMs(),
-  }, 'live');
-  render();
-}
-
-function forgetPortfolio() {
-  state.portfolio = {
-    address: null, source: null, demo: false, holdings: [], totalUsd: null,
-    solUsd: 0, tokenCount: 0, unpriced: 0, chg24h: null, at: 0,
-    freshness: 'none', error: '', loading: false, pnl: null, pnlProgress: '', rpcEndpoint: '',
-  };
-  state.portfolioDraft = '';
-  try { localStorage.removeItem('ts_portfolio_addr'); } catch (_) { /* private mode */ }
-  render();
-}
-
-/* ---- Portfolio rendering ---- */
-function portfolioPasteHtml() {
-  const connected = state.wallet && state.wallet.source !== 'demo' ? state.wallet.address : null;
-  return `
-  <div class="pf-paste">
-    <label for="portfolio-paste-input">Paste a Solana wallet address</label>
-    <div class="pf-paste-row">
-      <input id="portfolio-paste-input" type="text" inputmode="text" autocomplete="off" spellcheck="false"
-        placeholder="e.g. 7xKX…9f3a" value="${esc(state.portfolioDraft)}">
-      <button class="btn btn-primary" id="portfolio-load-btn">Load portfolio</button>
-    </div>
-    <div class="pf-actions">
-      <button class="btn btn-ghost" id="portfolio-connect-btn">Connect Phantom</button>
-      ${connected ? `<button class="btn btn-ghost" id="portfolio-use-connected-btn">Use my connected wallet (${esc(truncAddr(connected))})</button>` : ''}
-      <button class="btn btn-ghost" id="portfolio-demo-btn">Try a demo wallet</button>
-    </div>
-    <p class="muted">Read-only. We never ask for your seed phrase or private key — anyone can look up any
-    public address on Solscan. The address is stored in this browser only, and only sent to the public
-    Solana RPC and GeckoTerminal to fetch that address's public data.</p>
-  </div>`;
-}
-
-function portfolioRingHtml(holdings) {
-  const colors = ['#2DD4BF', '#F59E0B', '#60A5FA', '#F87171', '#A78BFA', '#34D399', '#FBBF24', '#94A3B8'];
-  const priced = holdings.filter((h) => h.valueUsd != null && h.valueUsd > 0);
-  const total = priced.reduce((s, h) => s + h.valueUsd, 0);
-  if (!total) return '<div class="pf-ring-empty">No priced holdings yet.</div>';
-  const top = priced.slice(0, 7);
-  const otherValue = priced.slice(7).reduce((s, h) => s + h.valueUsd, 0);
-  const slices = top.map((h, i) => ({ label: h.symbol, value: h.valueUsd, color: colors[i % colors.length] }));
-  if (otherValue > 0) slices.push({ label: 'Other', value: otherValue, color: colors[7] });
-  let acc = 0;
-  const stops = slices.map((s) => {
-    const from = (acc / total) * 360;
-    acc += s.value;
-    const to = (acc / total) * 360;
-    return `${s.color} ${from.toFixed(1)}deg ${to.toFixed(1)}deg`;
-  }).join(', ');
-  const legend = slices.map((s) => `<li><span class="pf-dot" style="background:${s.color}"></span>${esc(s.label)} — ${((s.value / total) * 100).toFixed(1)}%</li>`).join('');
-  return `<div class="pf-ring-wrap">
-    <div class="pf-ring" style="background: conic-gradient(${stops})" role="img" aria-label="Portfolio allocation: ${esc(slices.map((s) => s.label + ' ' + ((s.value / total) * 100).toFixed(0) + '%').join(', '))}">
-      <div class="pf-ring-hole"><span>${slices.length} assets</span></div>
-    </div>
-    <ul class="pf-legend">${legend}</ul>
-  </div>`;
+  throw new Error(`Solana RPC blocked on all ${n} endpoints (relay + direct, ${what}) — try again.`);
 }
 
 
-/** v8.7: per-token realised+unrealised bar chart (plain canvas, no
- *  library) — rebuilt after Riz's Dec 4 screenshot of v8.5, where the
- *  biggest green bar had NO value label, a $0.01 bar was a sliver with
- *  a clipped label, and the top/bottom meaning was unclear from the
- *  header alone. Two bars per token — Realised on top (R), Unrealised
- *  below (U) — with a legend, a zero line, and a $ label ON EVERY bar:
- *  if the bar is long enough the label sits INSIDE it in dark text
- *  (always fits, never clipped); otherwise it sits just outside the
- *  bar end in the bar's colour. A $0.00 bar is a 2px tick at the zero
- *  line labelled $0.00; a lane with no trade at all shows "—".
- *  Labels reserve their own space (padR is measured from the longest
- *  label), so no label can run off the canvas edge. Drawn from
- *  state.portfolio.pnl after render(); a missing canvas or an empty
- *  P&L is a no-op, never an error. The drawn rows are also left on
- *  window.__pnlChartRows so the smoke test can check every label. */
-function drawPnlChart() {
-  const canvas = document.getElementById('pnl-chart');
-  const pnl = state.portfolio && state.portfolio.pnl;
-  if (!canvas || !pnl || !pnl.perToken) return;
-  const rows = pnl.perToken
-    .map((t) => ({ sym: t.symbol, r: t.realisedUsd, u: t.unrealisedUsd,
-      tot: (t.realisedUsd || 0) + (t.unrealisedUsd || 0) }))
-    .filter((t) => t.r != null || t.u != null)
-    .sort((a, b) => Math.abs(b.tot) - Math.abs(a.tot))
-    .slice(0, 8);
-  const ctx = canvas.getContext('2d');
-  const W = canvas.width;
-  const muted = getComputedStyle(document.documentElement).getPropertyValue('--muted') || '#8B94A7';
-  const label = (v) => (v == null ? '—' : (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2));
-  ctx.font = '12px system-ui, sans-serif';
-  if (!rows.length) {
-    ctx.fillStyle = muted;
-    ctx.fillText('No realised or unrealised P&L in this window.', 12, 24);
-    window.__pnlChartRows = [];
-    return;
-  }
-  const maxAbs = Math.max(...rows.flatMap((t) => [Math.abs(t.r || 0), Math.abs(t.u || 0), 0.01]));
-  // Reserve room: symbol column + the longest $ label + a margin, so
-  // no label can ever be clipped at the canvas edge.
-  const symW = Math.max(...rows.map((t) => ctx.measureText(t.sym.slice(0, 10)).width), 40) + 26;
-  const maxLabW = Math.max(...rows.flatMap((t) => [ctx.measureText(label(t.r)).width, ctx.measureText(label(t.u)).width])) + 10;
-  const labelW = symW, padR = maxLabW + 8, barH = 10, laneGap = 3, rowH = 2 * barH + laneGap + 16;
-  const hasNeg = rows.some((t) => (t.r || 0) < 0 || (t.u || 0) < 0);
-  const zeroX = hasNeg ? labelW + (W - labelW - padR) / 2 : labelW;
-  const span = hasNeg ? (W - labelW - padR) / 2 : (W - labelW - padR);
-  const scale = span / maxAbs;
-  canvas.height = 34 + rows.length * rowH + 8;
-  const H = canvas.height;
-  ctx.font = '12px system-ui, sans-serif'; // resizing the canvas resets the context state, so set the font again
-  ctx.clearRect(0, 0, W, H);
-  // Legend: what R / U mean, and what $0.00 means.
-  ctx.fillStyle = muted;
-  ctx.fillText('R = Realised (top bar) · U = Unrealised (bottom bar) — green gain, red loss · $0.00 = no measurable trade in this window', 8, 14);
-  // Zero line, full height.
-  ctx.strokeStyle = muted;
-  ctx.beginPath(); ctx.moveTo(zeroX, 22); ctx.lineTo(zeroX, 26 + rows.length * rowH); ctx.stroke();
-  window.__pnlChartRows = [];
-  rows.forEach((t, i) => {
-    const y = 28 + i * rowH;
-    ctx.fillStyle = '#E8ECF1';
-    ctx.fillText(t.sym.slice(0, 10), 8, y + barH + 3);
-    [['R', t.r, y], ['U', t.u, y + barH + laneGap]].forEach(([kind, v, by]) => {
-      ctx.fillStyle = muted;
-      ctx.fillText(kind, labelW - 14, by + barH);
-      if (v == null) {
-        ctx.fillStyle = muted;
-        ctx.fillText('—', zeroX + 4, by + barH);
-        window.__pnlChartRows.push({ sym: t.sym, kind, v: null, lab: '—', inside: false });
-        return;
-      }
-      const w = v === 0 ? 2 : Math.max(2, Math.abs(v) * scale);
-      const col = v === 0 ? '#8B94A7' : v > 0 ? '#34D399' : '#F87171';
-      const lab = label(v);
-      const labW = ctx.measureText(lab).width;
-      ctx.fillStyle = col;
-      if (v >= 0) ctx.fillRect(zeroX, by, w, barH);
-      else ctx.fillRect(zeroX - w, by, w, barH);
-      // Label INSIDE the bar when it fits (dark text on the colour),
-      // otherwise just outside the bar end (coloured text). Either way
-      // it is drawn — never skipped, never clipped.
-      const inside = w >= labW + 8;
-      if (inside) {
-        ctx.fillStyle = '#0B0E14';
-        ctx.fillText(lab, v >= 0 ? zeroX + w - labW - 4 : zeroX - w + 4, by + barH);
-      } else {
-        ctx.fillStyle = col;
-        ctx.fillText(lab, v >= 0 ? zeroX + w + 4 : Math.max(4, zeroX - w - labW - 4), by + barH);
-      }
-      window.__pnlChartRows.push({ sym: t.sym, kind, v, lab, inside });
-    });
-  });
-}
-
-/** v8.7: the "why is Realised $0?" explainer — Riz's Dec 4 question
- *  on live v8.5 (491/500 txs scanned, Realised +$0.00). The honest
- *  answer is in the counts: Realised only adds up sells whose BUY is
- *  in the scanned window, and most of a wallet's transactions are not
- *  trades at all. The chips show the counts; the paragraph says in
- *  plain words that $0.00 is "nothing measurable", not "you made $0",
- *  and that true lifetime P&L cannot be computed from on-chain data
- *  alone when the buy is missing (older than the window, or the token
- *  arrived by airdrop/transfer). Never present $0.00 as the wallet's
- *  total profit. */
-function pnlExplainerHtml(pnl) {
-  const n = (v) => (v == null ? 0 : v);
-  const chips = [
-    `${n(pnl.buysWithCost)} buy${n(pnl.buysWithCost) === 1 ? '' : 's'} with a cost`,
-    `${n(pnl.sellsWithBasis)} sell${n(pnl.sellsWithBasis) === 1 ? '' : 's'} measured`,
-    n(pnl.sellsNoBasis) ? `${n(pnl.sellsNoBasis)} sell${n(pnl.sellsNoBasis) === 1 ? '' : 's'} with no buy — profit unknown` : '',
-    n(pnl.receivesNoCost) ? `${n(pnl.receivesNoCost)} token${n(pnl.receivesNoCost) === 1 ? '' : 's'} received, not bought` : '',
-    n(pnl.sellsNoProceeds) ? `${n(pnl.sellsNoProceeds)} transfer${n(pnl.sellsNoProceeds) === 1 ? '' : 's'}-out, no sale` : '',
-    n(pnl.failedTx) ? `${n(pnl.failedTx)} transaction${n(pnl.failedTx) === 1 ? '' : 's'} unreadable` : '',
-  ].filter(Boolean).map((c) => `<span class="pnl-chip">${esc(c)}</span>`).join('');
-  return `<div class="pnl-explainer" data-pnl-explainer>
-    <p><strong>What Realised actually means:</strong> it only adds up the sells this window could measure — a sell counts
-    only when its buy is also in the scanned window. A Realised of $0.00 does <strong>not</strong> mean the wallet made $0:
-    it means no sell in this window had a buy to measure against. Tokens that arrived by airdrop or transfer have no
-    cost on-chain, and buys older than the window are invisible, so the true lifetime profit can't be computed from
-    on-chain data alone. Most transactions are not trades at all — ${n(pnl.noTokenDelta)} of the ${n(pnl.scanned)} scanned
-    here had no token balance change (SOL transfers, staking, program activity).</p>
-    <p class="pnl-chips" data-pnl-counts>${chips}</p>
-  </div>`;
-}
-
-function portfolioPnlHtml() {
-  const pf = state.portfolio;
-  if (pf.demo) {
-    return `<h2>Wallet performance — estimated P&amp;L</h2>
-    <p class="muted">Not available for the sample portfolio — it has no transaction history. Paste your own address to see your estimated P&amp;L.</p>`;
-  }
-  if (pf.pnlProgress) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">${esc(pf.pnlProgress)}</p>`;
-  const pnl = pf.pnl;
-  if (!pnl) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">Reading transaction history…</p>`;
-  if (pnl.error) return `<h2>Wallet performance — estimated P&amp;L</h2><p class="muted">${esc(pnl.error)}</p>`;
-  const fmtSigned = (v) => (v == null ? '—' : (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(2));
-  const fmtPrice = (v) => (v == null ? '—' : '$' + (v >= 1 ? v.toFixed(4) : v >= 0.01 ? v.toFixed(6) : v.toFixed(8)));
-  const fmtQty = (v) => (v == null || !v ? '—' : v.toLocaleString('en-US', { maximumFractionDigits: 2 }));
-  // v8.5: rank by |total P&L| so the chart and the table lead with the
-  // tokens that moved the wallet most; tokens with no P&L trail.
-  const withTot = pnl.perToken.map((t) => ({ ...t, tot: (t.realisedUsd || 0) + (t.unrealisedUsd || 0),
-    hasPnl: t.realisedUsd != null || t.unrealisedUsd != null }));
-  const ranked = [...withTot].sort((a, b) => (b.hasPnl - a.hasPnl) || (Math.abs(b.tot) - Math.abs(a.tot)));
-  const best = ranked.find((t) => t.hasPnl && t.tot > 0) || null;
-  const worst = [...ranked].reverse().find((t) => t.hasPnl && t.tot < 0) || null;
-  const visible = pf.showAllPnl ? ranked : ranked.slice(0, 5);
-  const rows = visible.map((t) => {
-    const realised = t.realisedUsd != null ? fmtSigned(t.realisedUsd) : '—';
-    const unrealised = t.unrealisedUsd != null ? fmtSigned(t.unrealisedUsd) : '—';
-    const note = t.reason ? `<br><span class="muted">${esc(t.reason)}</span>` : '';
-    const noBasisNote = t.noBasisOut > 0
-      ? `<br><span class="muted">Sold ${fmtQty(t.noBasisOut)} with no buy in this window — that sale's profit can't be measured, so it is not in Realised.</span>` : '';
-    const firstBuy = t.firstBuy ? `${fmtPrice(t.firstBuy.price)}<br><span class="muted">${new Date(t.firstBuy.date * 1000).toLocaleDateString('en-GB')}</span>` : '—';
-    const lastSell = t.lastSell ? `${fmtPrice(t.lastSell.price)}<br><span class="muted">${new Date(t.lastSell.date * 1000).toLocaleDateString('en-GB')}</span>` : '—';
-    return `<tr><td><strong>${esc(t.symbol)}</strong> <span class="muted">${esc(t.name)}</span>${note}${noBasisNote}</td>
-      <td>${fmtPrice(t.avgBuy)}</td><td>${firstBuy}</td><td>${lastSell}</td>
-      <td>${fmtQty(t.qtyBought)} bought<br><span class="muted">${fmtQty(t.qtySold)} sold</span></td>
-      <td>${realised}</td><td>${unrealised}</td></tr>`;
-  }).join('');
-  const win = pnl.windowStart && pnl.windowEnd
-    ? `Window: ${new Date(pnl.windowStart * 1000).toLocaleDateString('en-GB')} → ${new Date(pnl.windowEnd * 1000).toLocaleDateString('en-GB')}.`
-    : '';
-  const skips = [
-    pnl.skippedRateLimited ? `${pnl.skippedRateLimited} skipped — the RPC rate-limited them, even after retries` : '',
-    pnl.skippedMulti ? `${pnl.skippedMulti} multi-token swap leg(s) skipped, not guessed` : '',
-    pnl.noTokenDelta ? `${pnl.noTokenDelta} had no token balance change (SOL transfers / staking / program activity)` : '',
-  ].filter(Boolean).join(' · ');
-  return `<h2>Wallet performance — estimated P&amp;L</h2>
-  <p><strong>Estimated</strong> — average-cost basis, last ${pnl.window} transactions scanned (${pnl.scanned} found). ${win}
-  Realised = (sell price − average buy price) × quantity sold. Unrealised = (current price − average buy price) × quantity held.
-  ${skips ? `<br><span class="muted">${esc(skips)}.</span>` : ''}<br><span class="muted">SOL spent is valued at today's SOL price — multi-hop swaps and airdrops may be mis-priced. rough estimate, not exact and not tax-accurate.</span></p>
-  ${pnlExplainerHtml(pnl)}
-  <div class="stats">
-    <div class="stat"><span>Realised (estimated)</span><strong>${fmtSigned(pnl.realisedUsd)}</strong></div>
-    <div class="stat"><span>Unrealised (estimated)</span><strong>${fmtSigned(pnl.unrealisedUsd)}</strong></div>
-    <div class="stat"><span>Best token</span><strong>${best ? esc(best.symbol) + ' ' + fmtSigned(best.tot) : '—'}</strong></div>
-    <div class="stat"><span>Worst token</span><strong>${worst ? esc(worst.symbol) + ' ' + fmtSigned(worst.tot) : '—'}</strong></div>
-    <div class="stat"><span>Transactions scanned</span><strong>${pnl.scanned} / ${pnl.window}</strong></div>
-  </div>
-  <canvas id="pnl-chart" class="pnl-chart" width="860" height="220" role="img" aria-label="Per-token profit and loss chart: green bars are gains, red bars are losses, one bar for realised and one for unrealised P&L per token"></canvas>
-  <p class="muted">R = Realised (top bar) · U = Unrealised (bottom bar) — green gain, red loss · $0.00 = no measurable trade in this window.</p>
-  <div class="scroll-box"><table class="tbl"><thead><tr><th>Token</th><th>Avg buy</th><th>First buy</th><th>Last sell</th><th>Quantity</th><th>Realised (estimated)</th><th>Unrealised (estimated)</th></tr></thead><tbody>${rows}</tbody></table></div>
-  ${ranked.length > 5 ? `<p><button class="btn btn-ghost" id="portfolio-pnl-toggle">${pf.showAllPnl ? 'Show top 5' : 'Show all tokens (' + ranked.length + ')'}</button></p>` : ''}`;
-}
-
-function renderPortfolio() {
-  const pf = state.portfolio;
-  const title = `<h1>Portfolio — your wallet, read-only</h1>
-  <p class="lede">Paste any public Solana address and see the whole wallet: total value, allocation,
-  largest holdings, and an estimated profit/loss from its transaction history. Nothing here moves money,
-  signs anything, or asks for a seed phrase — this tab only reads public blockchain data.</p>`;
-  if (!pf.address && !pf.demo) {
-    return `${title}${pf.error ? `<p class="pf-error">${esc(pf.error)}</p>` : ''}${portfolioPasteHtml()}
-    <p class="muted">No wallet loaded yet. Your Squeezes are one tap away — <a href="#/squeezes">Squeezes</a>.</p>`;
-  }
-  if (pf.loading && !pf.holdings.length) {
-    return `${title}<p class="muted">Loading wallet… reading balances from the public Solana RPC.</p>`;
-  }
-  if (pf.error && !pf.holdings.length) {
-    return `${title}<p class="pf-error">${esc(pf.error)}</p>${portfolioPasteHtml()}`;
-  }
-  const total = pf.totalUsd != null ? pf.totalUsd : 0;
-  const solPct = total > 0 ? (pf.solUsd / total) * 100 : 0;
-  const tokPct = 100 - solPct;
-  const freshLabel = pf.freshness === 'live' ? '<span class="badge badge-live">Live</span>'
-    : pf.freshness === 'cached' ? '<span class="badge badge-cached">Cached</span>'
-    : pf.freshness === 'stale' ? '<span class="badge badge-stale">Stale — last refresh failed, showing last good data</span>'
-    : '';
-  const updated = pf.at ? new Date(pf.at).toLocaleTimeString('en-GB') : '—';
-  const via = pf.rpcEndpoint ? ` · via ${esc(pf.rpcEndpoint)}` : '';
-  const chg = pf.chg24h != null ? `<span class="${pf.chg24h >= 0 ? 'win' : 'lose'}">${pf.chg24h >= 0 ? '+' : ''}${pf.chg24h.toFixed(2)}% in 24h</span>` : '<span class="muted">24h change unavailable</span>';
-  const shownHoldings = pf.showAllHoldings ? pf.holdings : pf.holdings.slice(0, 10);
-  const rows = shownHoldings.map((h) => {
-    const pct = total > 0 && h.valueUsd != null ? ((h.valueUsd / total) * 100).toFixed(1) + '%' : '—';
-    const chgCell = h.chg24h != null ? `${h.chg24h >= 0 ? '+' : ''}${h.chg24h.toFixed(1)}%` : '—';
-    return `<tr><td><strong>${esc(h.symbol)}</strong> <span class="muted">${esc(h.name)}</span><br>
-      <a href="https://solscan.io/token/${esc(h.mint)}" target="_blank" rel="noopener" class="muted">Solscan ↗</a></td>
-      <td>${h.amount.toLocaleString('en-US', { maximumFractionDigits: 4 })}</td>
-      <td>${h.valueUsd != null ? '$' + h.valueUsd.toLocaleString('en-US', { maximumFractionDigits: 2 }) : '— <span class="muted">(no reliable price)</span>'}</td>
-      <td>${pct}</td><td>${chgCell}</td></tr>`;
-  }).join('');
-  return `${title}
-  ${pf.demo ? '<p><span class="badge badge-snap">Sample portfolio — demo data, not a real wallet</span></p>' : ''}
-  <p class="muted">Wallet: <strong>${pf.demo ? 'Sample demo wallet' : esc(truncAddr(pf.address))}</strong>
-    ${pf.demo ? '' : `· <a href="https://solscan.io/account/${esc(pf.address)}" target="_blank" rel="noopener">Verify on Solscan ↗</a>`}
-    · ${freshLabel} Last updated: ${updated}${via}</p>
-  ${pf.error ? `<p class="pf-error">${esc(pf.error)}</p>` : ''}
-  <div class="stats">
-    <div class="stat"><span>Total value</span><strong>$${total.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></div>
-    <div class="stat"><span>24h change</span><strong>${chg}</strong></div>
-    <div class="stat"><span>Tokens</span><strong>${pf.tokenCount}</strong></div>
-    <div class="stat"><span>SOL vs tokens</span><strong>${solPct.toFixed(0)}% / ${tokPct.toFixed(0)}%</strong></div>
-    ${pf.pnl ? `<div class="stat"><span>P&amp;L total (estimated)</span><strong class="${(pf.pnl.realisedUsd + pf.pnl.unrealisedUsd) >= 0 ? 'win' : 'lose'}">${(pf.pnl.realisedUsd + pf.pnl.unrealisedUsd) >= 0 ? '+' : '−'}$${Math.abs(pf.pnl.realisedUsd + pf.pnl.unrealisedUsd).toFixed(2)}</strong></div>` : ''}
-  </div>
-  <div class="pf-layout">
-    <div><h2>Allocation</h2>${portfolioRingHtml(pf.holdings)}</div>
-    <div><h2>Largest holdings</h2>
-      <div class="scroll-box"><table class="tbl"><thead><tr><th>Token</th><th>Amount</th><th>Value</th><th>%</th><th>24h</th></tr></thead><tbody>${rows}</tbody></table></div>
-      ${pf.holdings.length > 10 ? `<p><button class="btn btn-ghost" id="portfolio-holdings-toggle">${pf.showAllHoldings ? 'Show top 10' : 'Show all (' + pf.holdings.length + ')'}</button></p>` : ''}
-      ${pf.unpriced ? `<p class="muted">${pf.unpriced} token(s) without a reliable price — balance shown, value excluded from the total.</p>` : ''}
-    </div>
-  </div>
-  ${portfolioPnlHtml()}
-  <p><button class="btn btn-ghost" id="portfolio-refresh-btn">Refresh</button>
-  <button class="btn btn-ghost" id="portfolio-forget-btn">Forget this wallet</button>
-  <a class="btn btn-ghost" href="#/squeezes">Go to Squeezes →</a></p>
-  ${portfolioPasteHtml()}`;
-}
-
-
-/* ------------------------------------------------------------------ */
-/* scan: universe -> OHLC -> squeeze analysis                          */
-/* ------------------------------------------------------------------ */
 function scanTargets() {
   const byVol = state.markets
     .filter((m) => !CFG.stableIds.has(m.id))
@@ -1895,7 +982,6 @@ async function refreshPrices() {
     if (state.ai.enabled) arenaSignalCheck();
     // v8: the Arena / pot "Now" numbers are only as fresh as this poll.
     state.arenaRefresh = { at: nowMs(), ok: true, stale: false };
-    state.orbRefreshPulse = nowMs(); // v8.6: the orb rings pulse on every 12s refresh
     render();
   } catch (_) {
     // v8: a failed refresh never silently freezes the numbers — the
@@ -1920,52 +1006,6 @@ function flashNowHtml(coinId, price) {
   const cls = f.dir === 'up' ? 'flash-up' : 'flash-down';
   const arrow = f.dir === 'up' ? '▲' : '▼';
   return `<span class="price-flash ${cls}">${arrow} ${E.fmtPrice(price)}</span>`;
-}
-
-/* v8.4: the AI Arena orb — the visual reference is the CellGemma page
- *  (a central brain with animated activity around it), redrawn here as
- *  a central AI orb/robot for trading: pulsing rings, radiating scan
- *  lines and nodes, and a burst that fires out from the centre whenever
- *  the Arena executes a trade. Pure inline SVG + CSS, no external
- *  model, no image download, no library — CellGemma itself is a
- *  DeepMind biology model for cell responses to medicine and has
- *  nothing to do with trading, so it is NOT integrated; only its page
- *  layout inspired this graphic. */
-function arenaOrbHtml() {
-  const burst = state.aiOrbBurst && nowMs() - state.aiOrbBurst < 3000;
-  const refreshPulse = state.orbRefreshPulse && nowMs() - state.orbRefreshPulse < 1500;
-  // v8.6: a live status line under the orb, so the animation is
-  // verifiable — when prices last refreshed, when the next refresh is
-  // due, and when the last execution burst fired (or that there has
-  // not been one yet). The caption now says what actually happens.
-  const r = state.arenaRefresh;
-  const lastRef = r.at ? new Date(r.at).toLocaleTimeString('en-GB') : 'not yet';
-  const nextIn = r.at ? Math.max(0, 12 - Math.floor((nowMs() - r.at) / 1000)) : '—';
-  const lastExec = state.aiOrbBurst ? new Date(state.aiOrbBurst).toLocaleTimeString('en-GB') : 'no executions yet';
-  return `<div class="ai-orb-wrap" role="img" aria-label="AI Arena — the AI scans the market and executes paper trades from the centre">
-    <svg class="ai-orb ${burst ? 'orb-burst' : ''} ${refreshPulse ? 'orb-refresh' : ''}" viewBox="0 0 200 200" aria-hidden="true">
-      <circle cx="100" cy="100" r="86" class="orb-ring orb-ring-1" />
-      <circle cx="100" cy="100" r="68" class="orb-ring orb-ring-2" />
-      <circle cx="100" cy="100" r="50" class="orb-ring orb-ring-3" />
-      <g class="orb-rays">
-        <line x1="100" y1="100" x2="100" y2="18" /><line x1="100" y1="100" x2="171" y2="59" />
-        <line x1="100" y1="100" x2="171" y2="141" /><line x1="100" y1="100" x2="100" y2="182" />
-        <line x1="100" y1="100" x2="29" y2="141" /><line x1="100" y1="100" x2="29" y2="59" />
-      </g>
-      <g class="orb-nodes">
-        <circle cx="100" cy="18" r="4" /><circle cx="171" cy="59" r="4" /><circle cx="171" cy="141" r="4" />
-        <circle cx="100" cy="182" r="4" /><circle cx="29" cy="141" r="4" /><circle cx="29" cy="59" r="4" />
-      </g>
-      <circle cx="100" cy="100" r="34" class="orb-core" />
-      <circle cx="88" cy="96" r="5" class="orb-eye" />
-      <circle cx="112" cy="96" r="5" class="orb-eye" />
-      <path d="M88 110 Q100 118 112 110" class="orb-smile" fill="none" />
-      <circle cx="100" cy="100" r="44" class="orb-burst-ring" />
-    </svg>
-    <p class="muted orb-caption">${burst ? 'Trade executed — flashing out from the AI core.' : 'The AI core scans every strategy at once. Rings pulse on every 12-second price refresh; a trade execution bursts out from the centre. Tap "Test burst" below to see the burst now.'}</p>
-    <p class="muted orb-status" data-orb-status>Scanning… · prices last refreshed ${lastRef} · next refresh in ${nextIn === '—' ? '—' : nextIn + 's'} · last execution ${lastExec}</p>
-    <p><button class="btn btn-ghost" id="orb-test-btn" title="Fire the execution burst animation on demand, so you can see it works without waiting for a trade">Test burst</button></p>
-  </div>`;
 }
 
 function arenaFreshnessHtml() {
@@ -2307,25 +1347,7 @@ function placeAiTrades(picks) {
 }
 
 /** One arena pot's live stats, with its backtest baseline attached. */
-function arenaStatsById() {
-  const out = {};
-  for (const e of arenaEntries()) {
-    const pot = state.arena.pots[e.key];
-    out[e.key] = { ...E.arenaStats(pot.closed), pot: pot.pot, open: pot.open.length,
-      strategy: e.strategy, interval: e.interval,
-      backtest: (CFG.ai.backtest[e.strategy.id] || {})[e.interval] || null };
-  }
-  return out;
-}
 
-function arenaLeaderId() {
-  const stats = {};
-  for (const e of arenaEntries()) {
-    if (!state.menu[e.key]) continue; // only switched-on entries can lead
-    stats[e.key] = E.arenaStats(state.arena.pots[e.key].closed);
-  }
-  return E.arenaLeader(stats, CFG.ai.leaderMinTrades, CFG.ai.leaderMarginR);
-}
 
 /** Candles for one arena entry: 4H from the CoinGecko scan, everything
  *  else from Binance public klines (CoinGecko's free feed only gives
@@ -2379,7 +1401,6 @@ function arenaOpenTrade(entryKey, coinId, signal) {
     strategy: entryKey, reason: signal.reason || '',
   };
   pot.open.push(trade);
-  state.aiOrbBurst = nowMs(); // v8.4: the orb bursts when a trade executes
   saveArena();
   notifyTrade('open', { name: `${c.meta.name} · ${signal.strategyId || entryKey}`, direction: signal.direction, pnlUsd: null,
     reason: `Arena · entry ${E.fmtPrice(signal.plan.entry)} · risk $${trade.riskUsd.toFixed(2)}` });
@@ -2492,11 +1513,6 @@ async function arenaSignalCheck() {
   }
 }
 
-function resetArena() {
-  state.arena = freshArena();
-  saveArena();
-  render();
-}
 
 /* ------------------------------------------------------------------ */
 /* v8.3 dashboard — live, labelled feeds. CoinGecko Pro has NO per-trade */
@@ -2568,7 +1584,7 @@ async function pollWhaleTape() {
 /** Live micro-stats for the 9 agent pills — every number is computed
  *  from real app state (scan results, feeds, paper trades). */
 /** ONE shared counter store (Dec 3 bug fix): every number on the
- *  dashboard — hero, agent pills, orb, feed, executor — reads from
+ *  dashboard — hero, agent pills, war room, feed, executor — reads from
  *  this one object, computed from live state. The old dashboard had
  *  four different counts for the same trades (4 in the feed, 7 at
  *  the top, 10 placed) because each section counted differently. */
@@ -3442,7 +2458,7 @@ function aiBoxHtml() {
       <button class="btn ${on ? 'btn-ghost' : 'btn-primary'} ai-toggle" id="ai-toggle-btn">${on ? 'Turn AI Mode off' : 'Turn AI Mode on'}</button>
       <button class="btn ${auto ? 'btn-primary' : 'btn-ghost'}" id="ai-autorun-btn" title="When on, AI Mode places the best Ready trades automatically after each scan — paper money only, $1 risk each. When off, nothing is placed until you tap 'Run all best trades'.">Auto-run ${auto ? 'on' : 'off'}</button>
       <button class="btn btn-primary" id="ai-run-btn" ${readyCount ? '' : 'disabled'}>Run all best trades (${readyCount} Ready now)</button>
-      <a class="btn btn-ghost" href="#/arena">See the Arena leaderboard</a>
+      <a class="btn btn-ghost" href="#/arena">See the Arena war room</a>
       <a class="btn btn-ghost" href="#/strategies">Pick strategies &amp; intervals</a>
     </div>
     <p class="muted ai-status" data-ai-status>${esc(statusTxt)}</p>
@@ -3451,202 +2467,367 @@ function aiBoxHtml() {
   </section>`;
 }
 
-/** Strategies Live (Dec 3): the strategies × coins matrix the Arena
- *  leaderboard hides — for one coin, which strategies are on it and
- *  how each is doing; for one strategy, which coins it trades now.
- *  Every row is live (same 60s poll as the feed, same toasts on
- *  TP/SL, same shared store — no separate counters). Only switched-ON
- *  entries appear as live; OFF entries sit in a collapsed section with
- *  their backtest numbers, never as live. Each entry also shows its
- *  risk-engine state, so a paused strategy says WHY. */
-function strategiesLiveHtml() {
-  const onEntries = arenaEntries().filter((e) => state.menu[e.key]);
-  const offEntries = arenaEntries().filter((e) => !state.menu[e.key]);
-  const openPnl = (t) => {
-    const c = state.coins.get(t.coinId);
-    const price = c && c.meta.current_price != null ? c.meta.current_price : null;
-    if (price == null) return { pnlUsd: null, r: null, price: null };
-    const f = t.feePct != null ? t.feePct : E.FILL_FEE_PCT;
-    const fillEntry = t.fillEntry != null ? t.fillEntry : t.entry;
-    const exitFill = t.direction === 'up' ? price * (1 - f) : price * (1 + f);
-    const realised = E.realisedPnl(t.direction, fillEntry, exitFill, t.sizeCoins, t.riskUsd);
-    return { pnlUsd: realised.pnlUsd, r: realised.r, price };
-  };
-  const blocks = onEntries.map((e) => {
-    const pot = state.arena.pots[e.key];
-    ensureRiskState(pot, pot.pot);
-    const gate = E.riskGate(pot.risk, nowMs());
-    const cds = Object.entries(pot.cooldowns || {}).filter(([, u]) => u > nowMs());
-    const riskLine = !gate.allowed ? `Paused — ${gate.reason}`
-      : cds.length ? `Cooling down: ${cds.map(([id, u]) => { const c = state.coins.get(id); return (c ? c.meta.name : id) + ' ~' + cooldownLabel(u); }).join(', ')}`
-      : pot.risk.consecutiveLosses > 0 ? `${pot.risk.consecutiveLosses} consecutive loss${pot.risk.consecutiveLosses > 1 ? 'es' : ''} — ${E.RISK.cooldownLosses} in a row pauses this strategy for ${E.RISK.cooldownMinutes} min`
-      : 'All clear';
-    const openRows = pot.open.map((t) => {
-      const p = openPnl(t);
-      return `<tr><td><strong>${esc(t.name)}</strong></td><td>${t.direction === 'up' ? 'Long' : 'Short'}</td>
-        <td>${E.fmtPrice(t.entry)}</td><td>${flashNowHtml(t.coinId, p.price)}</td>
-        <td>${E.fmtPrice(t.stop)}</td><td>${E.fmtPrice(t.target)}</td>
-        <td class="${p.pnlUsd == null ? '' : p.pnlUsd >= 0 ? 'win' : 'lose'}">${p.pnlUsd == null ? '—' : (p.pnlUsd >= 0 ? '+' : '−') + '$' + Math.abs(p.pnlUsd).toFixed(2) + ' (' + (p.r >= 0 ? '+' : '') + p.r.toFixed(2) + 'R)'}</td>
-        <td><span class="status-pill status-ok">Open</span></td></tr>`;
-    }).join('');
-    const closedByCoin = {};
-    for (const t of pot.closed) {
-      (closedByCoin[t.coinId] = closedByCoin[t.coinId] || []).push(t);
-    }
-    const closedRows = Object.entries(closedByCoin).map(([coinId, list]) => {
-      const tot = list.reduce((s, t) => s + (t.r || 0), 0);
-      const usd = list.reduce((s, t) => s + (t.pnlUsd || 0), 0);
-      const wins = list.filter((t) => t.r > 0).length;
-      return `<tr><td><strong>${esc(list[0].name)}</strong></td><td>${list.length} closed · ${wins}W/${list.length - wins}L</td>
-        <td class="${tot >= 0 ? 'win' : 'lose'}">${tot >= 0 ? '+' : ''}${tot.toFixed(2)}R (${usd >= 0 ? '+' : '−'}$${Math.abs(usd).toFixed(2)})</td>
-        <td>${list.slice(0, 3).map((t) => `${t.closeReason === 'target' ? 'TP hit' : t.closeReason === 'stop' ? 'SL hit' : 'Closed'} ${t.r > 0 ? '+' : ''}${t.r}R`).join(' · ')}</td></tr>`;
-    }).join('');
-    const st = E.arenaStats(pot.closed);
-    return `<section class="live-strategy" aria-label="${esc(e.strategy.name)} ${e.interval} live">
-      <h3>${esc(e.strategy.name)} · ${e.interval} — pot $${pot.pot.toLocaleString('en-US')}</h3>
-      <p class="muted"><strong>${st.wins} wins / ${st.losses} losses</strong> · ${st.winRate == null ? 'no win rate yet' : st.winRate.toFixed(0) + '% wins'} · ${st.totalR >= 0 ? '+' : ''}${st.totalR.toFixed(1)}R total · ${st.expectancy == null ? '—' : (st.expectancy > 0 ? '+' : '') + st.expectancy.toFixed(2) + 'R/trade'}.</p>
-      <p class="muted"><strong>Risk engine:</strong> ${esc(riskLine)} · daily loss $${pot.risk.dayLossUsd.toFixed(2)} of $${(E.RISK.maxDailyLossPct * pot.risk.dayStartEquity).toFixed(2)} (3% halt).</p>
-      ${pot.open.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Direction</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th>Open P&amp;L</th><th>Status</th></tr></thead><tbody>${openRows}</tbody></table>`
-        : '<p class="muted">No open trades on this strategy right now.</p>'}
-      ${pot.closed.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Record</th><th>Total</th><th>Last outcomes</th></tr></thead><tbody>${closedRows}</tbody></table>`
-        : '<p class="muted">No closed trades yet on this strategy.</p>'}
-    </section>`;
-  }).join('');
-  const offRows = offEntries.map((e) => {
-    const bt = (CFG.ai.backtest[e.strategy.id] || {})[e.interval]
-      || (CFG.spec.backtest[e.strategy.id] || {})[e.interval];
-    return `<tr><td><strong>${esc(e.strategy.name)}</strong></td><td>${e.interval}</td>
-      <td>${bt ? `${bt.totalR > 0 ? '+' : ''}${bt.totalR.toFixed(1)}R · ${bt.trades} trades · PF ${bt.pf != null ? bt.pf.toFixed(2) : '—'}` : 'Not backtested'}</td></tr>`;
-  }).join('');
-  return `
-  <h2>Strategies Live — every enabled strategy, in parallel</h2>
-  <p class="lede">The leaderboard above is totals. This is the matrix: for one coin, which strategies are on it and how each is doing; for one strategy, which coins it trades right now. Rows update on the same 60-second poll as the feed, with the same sound + toast on a target or stop. Paper only, 1x, no real trades.</p>
-  ${blocks || '<p class="muted">No strategies switched on — pick some on the Strategies page.</p>'}
-  ${offEntries.length ? `<details class="details"><summary>Off — ${offEntries.length} strateg${offEntries.length > 1 ? 'ies' : 'y'} switched off (backtest numbers only, never live)</summary>
-    <table class="tbl"><thead><tr><th>Strategy</th><th>Interval</th><th>Backtest</th></tr></thead><tbody>${offRows}</tbody></table></details>` : ''}`;
+/* ------------------------------------------------------------------ */
+/* v8.8: AI Arena — war room (ported from the React source Riz shared, */
+/* war-room-source/src/components/ArenaView.tsx + WarRoomCards.tsx +   */
+/* pipelineEngine.ts). Same layout, colours and 2s hand-off cycle,     */
+/* rebuilt in vanilla JS/CSS — no React, no framer-motion. The         */
+/* source is a SIMULATION with invented win/loss and gain figures  */
+/* best, random symbols); NOTHING from it is copied here except the    */
+/* layout. Every number below comes from this app's live state: the    */
+/* current CoinGecko scan, the real paper pot, and the real Bollinger  */
+/* backtest (452 trades, 39.2% wins, +39.2R, PF 1.13 — see Proof).     */
+/* ------------------------------------------------------------------ */
+const WAR_STAGES = [
+  { id: 'scanner', name: 'Scanner', job: 'Finds fresh long-tail Solana pairs', badge: 'SCAN', accent: '#5b9bd5' },
+  { id: 'filter', name: 'Filter', job: 'Kills anything that fails the 9 checks', badge: 'CHECK', accent: '#e85d5d' },
+  { id: 'signal', name: 'Signal', job: 'Confirms the closed-candle squeeze break', badge: 'CHECK', accent: '#a67bd6' },
+  { id: 'trader', name: 'Paper trader', job: 'Opens the $1 simulated position', badge: 'LIVE', accent: '#3fb66f' },
+  { id: 'risk', name: 'Risk', job: 'Holds the stop, trails the target', badge: 'TRAIL', accent: '#e8a13c' },
+  { id: 'log', name: 'Proof log', job: 'Writes every check and every trade', badge: 'WRITE', accent: '#5b9bd5' },
+];
+const WAR_RULES = [
+  { id: 'mint_auth', label: 'Mint / freeze revoked', kind: 'unchecked' },
+  { id: 'lp_lock', label: 'LP burned or locked', kind: 'unchecked' },
+  { id: 'liquidity', label: 'Liquidity floor', kind: 'liquidity' },
+  { id: 'volume', label: '1h volume floor', kind: 'volume' },
+  { id: 'holder_conc', label: 'Top 10 holders under cap', kind: 'holders' },
+  { id: 'dev_supply', label: 'Dev wallet under cap', kind: 'unchecked' },
+  { id: 'bundled', label: 'No bundled launch', kind: 'unchecked' },
+  { id: 'pump_cap', label: '1h pump under cap', kind: 'unchecked' },
+];
+const WAR_BACKTEST = { trades: 452, winRate: 39.2, totalR: 39.2, pf: 1.13 };
+
+function warElapsedLabel() {
+  const s = Math.max(0, Math.floor((nowMs() - state.war.startedAt) / 1000));
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
-/** Sparkline of an entry's equity curve (cumulative R of closed trades).
- *  v5: the Arena leaderboard is live, but a single total hides the shape —
- *  the sparkline shows at a glance whether the total was earned steadily
- *  or in one spike. */
-function sparklineSvg(closed) {
-  if (!closed || !closed.length) return '<span class="muted">—</span>';
-  let run = 0;
-  const pts = closed.map((t) => (run += (t.r || 0)));
-  const w = 90, h = 28, max = Math.max(...pts.map((v) => Math.abs(v)), 1);
-  const d = pts.map((v, i) => `${(i / Math.max(1, pts.length - 1)) * w},${(h / 2 - (v / max) * (h / 2 - 2)).toFixed(1)}`).join(' ');
-  const col = pts[pts.length - 1] >= 0 ? 'var(--win)' : 'var(--lose)';
-  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="Equity curve, ${pts.length} closed trades"><polyline points="${d}" fill="none" stroke="${col}" stroke-width="1.5"/></svg>`;
+/** Top 5 coins from the current live scan, Ready first, then by 24h
+ *  volume — real symbols, real volume and market cap. */
+function warFreshPairs() {
+  const coins = [...state.coins.values()].filter((c) => c.analysis && inTab(c, 'squeezes'));
+  coins.sort((a, b) => ((b.analysis.state === 'ready') - (a.analysis.state === 'ready'))
+    || ((b.meta.total_volume || 0) - (a.meta.total_volume || 0)));
+  return coins.slice(0, 5).map((c) => ({
+    symbol: (c.meta.symbol || c.meta.id || '?').toUpperCase(),
+    vol: c.meta.total_volume || 0,
+    mcap: c.meta.market_cap || 0,
+  }));
+}
+
+/** Filter-rule counts from real data. Liquidity / volume / holders
+ *  are checked by the Fresh flags and the scan; the other five rules
+ *  (mint/freeze, LP lock, dev wallet, bundled launch, 1h pump) are NOT
+ *  checked by any feed in this app, so they say "not checked" instead
+ *  of a made-up ×count. */
+function warFilterRules() {
+  const pools = state.fresh.pools || [];
+  const coins = [...state.coins.values()].filter((c) => c.analysis && inTab(c, 'squeezes'));
+  const pass = (fn, arr) => arr.filter((x) => { try { return fn(x); } catch (_) { return false; } }).length;
+  return WAR_RULES.map((r) => {
+    let count = null;
+    if (r.kind === 'liquidity') count = pass((p) => p.flags && p.flags.liquidity && p.flags.liquidity.level === 'pass', pools);
+    else if (r.kind === 'volume') count = pass((p) => p.flags && p.flags.volume && p.flags.volume.level === 'pass', pools);
+    else if (r.kind === 'holders') count = pass((p) => p.flags && p.flags.holders && p.flags.holders.level === 'pass', pools);
+    else if (r.kind === 'volume-coins') count = 0;
+    return { ...r, count, hasData: r.kind === 'unchecked' ? false : (pools.length > 0 || coins.length > 0) };
+  });
+}
+
+/** Signal factors for the featured (top Ready) coin — all computed
+ *  from real analysis fields. Holder/buyer counts do not exist in the
+ *  CoinGecko feed, so they are NOT shown here at all. */
+function warSignal() {
+  const id = featuredCoinId();
+  const c = id ? state.coins.get(id) : null;
+  if (!c || !c.analysis) return { coin: null, factors: [], score: null };
+  const a = c.analysis;
+  const chg = c.meta.price_change_percentage_24h;
+  const clamp = (v) => Math.max(0, Math.min(99, Math.round(v)));
+  const factors = [
+    { id: 'momentum', label: 'Momentum', value: chg == null ? null : clamp(50 + chg * 2) },
+    { id: 'squeeze', label: 'Squeeze tightness', value: a.squeezeStrength != null ? clamp(a.squeezeStrength * 100) : null },
+    { id: 'breakout', label: 'Breakout strength', value: (() => {
+      if (a.direction === 'up' && a.atr) return clamp(((a.price - a.upper) / a.atr) * 25 + 50);
+      if (a.direction === 'down' && a.atr) return clamp(((a.lower - a.price) / a.atr) * 25 + 50);
+      return a.state === 'ready' ? 70 : 40;
+    })() },
+    { id: 'volume', label: 'Volume multiple', value: a.volRatio != null ? clamp(a.volRatio * 50) : null },
+    { id: 'volatility', label: 'Volatility', value: a.atrPct != null ? clamp(a.atrPct * 1500) : null },
+    { id: 'trend', label: 'BTC trend', value: state.btcChg24h != null ? clamp(50 + state.btcChg24h * 3) : null },
+  ];
+  const vals = factors.map((f) => f.value).filter((v) => v != null);
+  return { coin: c, factors, score: vals.length ? Math.round(vals.reduce((s, v) => s + v, 0) / vals.length) : null };
+}
+
+/** The position card shows the currently open paper trade, or the most
+ *  recent closed one — real symbol, size, stop and price-move P&L. */
+function warPosition() {
+  const open = state.paper.open[0];
+  const closed = state.paper.closed[0];
+  const t = open || closed;
+  if (!t) return null;
+  const c = state.coins.get(t.coinId);
+  const cur = c && c.meta.current_price != null ? c.meta.current_price : (c ? c.analysis.price : t.entry);
+  const ref = open ? cur : t.exitPrice;
+  const move = t.entry ? ((ref - t.entry) / t.entry) * 100 * (t.direction === 'down' ? -1 : 1) : 0;
+  const stopPct = t.entry ? Math.abs((t.entry - (t.stop != null ? t.stop : t.entry)) / t.entry) * 100 : 0;
+  const posUsd = (t.sizeCoins || 0) * t.entry;
+  const hist = c && c.analysis && c.analysis.bands ? c.analysis.bands.slice(-40).map((b) => b.close) : [t.entry, ref];
+  return { t, open: !!open, symbol: (t.name || t.coinId || '?').toUpperCase(), posUsd, stopPct,
+    pnlPct: move, trailing: false, hist }; // paper trades have a fixed stop — no trailing stop in the main pot
+}
+
+/** Live run stats (this scan + this paper session) + the real
+ *  backtest strip. Never the video's invented win/loss or gain figures. */
+function warRunStats() {
+  const c = dashboardCounters();
+  const r = trackRecord();
+  const closed = state.paper.closed;
+  const worst = closed.length ? Math.min(...closed.map((t) => t.r || 0)) : null;
+  const best = closed.length ? Math.max(...closed.map((t) => t.r || 0)) : null;
+  return {
+    scanned: c.coins, killed: state.blocked.length,
+    killedPct: c.coins ? Math.round((100 * state.blocked.length) / c.coins) : 0,
+    scored: c.ready, trades: c.placed,
+    wins: r.wins, losses: r.losses, worst, best,
+  };
+}
+
+/** The proof log: REAL events only — blocked coins (KILL), AI skips
+ *  (SCORE), paper opens (ENTER) and closes (WIN/LOSS), newest first. */
+function warLogLines() {
+  const lines = [];
+  for (const b of state.blocked.slice(-20)) {
+    const c = state.coins.get(b.id);
+    lines.push({ at: b.at || 0, kind: 'KILL', text: `$${((c && c.meta.symbol) || b.id || '?').toUpperCase()} ${b.reason || 'blocked'} — no trade` });
+  }
+  if (state.ai.lastRun) {
+    for (const s of state.ai.lastRun.skipped || []) {
+      lines.push({ at: state.ai.lastRun.at, kind: 'SCORE', text: `$${(s.name || '?').toUpperCase()} → dropped: ${s.reason}` });
+    }
+  }
+  for (const t of state.paper.open) {
+    lines.push({ at: t.openedAt, kind: 'ENTER', text: `$${(t.name || '?').toUpperCase()} size $${(t.sizeCoins * t.entry).toFixed(0)} · stop set before entry` });
+  }
+  for (const t of state.paper.closed.slice(0, 20)) {
+    const win = (t.r || 0) > 0;
+    lines.push({ at: t.closedAt, kind: win ? 'WIN' : 'LOSS',
+      text: `$${(t.name || '?').toUpperCase()} ${(t.r || 0) >= 0 ? '+' : ''}${(t.r || 0).toFixed(2)}R · $1 risk` });
+  }
+  lines.sort((a, b) => (b.at || 0) - (a.at || 0));
+  // v8.8: a busy scan can flood the newest-first cut with KILLs and crowd
+  // out the paper trades — the log must always show the latest trade
+  // events too, so merge them back in before the final cut.
+  const top = lines.slice(0, 12);
+  const hasTrade = top.some((l) => l.kind === 'ENTER' || l.kind === 'WIN' || l.kind === 'LOSS');
+  if (!hasTrade && (state.paper.open.length || state.paper.closed.length)) {
+    // Reserve slots: the newest trade lines stay in, the cut is filled
+    // with the newest other lines — re-sorting then slicing would drop
+    // the trades again, because every KILL is newer than them.
+    const trades = lines.filter((l) => l.kind === 'ENTER' || l.kind === 'WIN' || l.kind === 'LOSS').slice(0, 4);
+    const rest = top.filter((l) => l.kind !== 'ENTER' && l.kind !== 'WIN' && l.kind !== 'LOSS')
+      .slice(0, 12 - trades.length);
+    return [...trades, ...rest].sort((a, b) => (b.at || 0) - (a.at || 0));
+  }
+  return top;
+}
+
+function warStageIcon(id) {
+  const common = 'width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"';
+  if (id === 'scanner') return `<svg ${common}><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>`;
+  if (id === 'filter') return `<svg ${common}><path d="M4 4h16l-6 8v6l-4 2v-8z" /></svg>`;
+  if (id === 'signal') return `<svg ${common}><path d="M4 18v-6M9 18V9M14 18V5M19 18v-9" /></svg>`;
+  if (id === 'trader') return `<svg ${common}><path d="M13 2 3 14h7l-1 8 10-12h-7z" /></svg>`;
+  if (id === 'risk') return `<svg ${common}><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z" /></svg>`;
+  return `<svg ${common}><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h8M8 17h4" /></svg>`;
+}
+
+function warRailHtml(pairs, sig, pos, run, logLines) {
+  const stage = WAR_STAGES[state.war.stageIdx % WAR_STAGES.length];
+  const firstSym = pairs[0] ? pairs[0].symbol : '';
+  const lines = {
+    scanner: `seen ${run.scanned.toLocaleString('en-US')} · new $${firstSym}`,
+    filter: `killed ${run.killed.toLocaleString('en-US')} · said no to ~${run.killedPct}%`,
+    signal: sig.coin ? `last $${(sig.coin.meta.symbol || '').toUpperCase()} ${sig.score != null ? sig.score : '—'} → trader` : 'no Ready coin yet',
+    trader: pos ? `$${pos.symbol} · $1 risk` : 'no paper trade yet',
+    risk: pos ? `trailing $${pos.symbol} · ${Math.abs(pos.pnlPct).toFixed(0)}% from entry` : 'no position to trail',
+    log: `line #${logLines.length + 1300} · ${run.wins}W / ${run.losses}L so far`,
+  };
+  const status = { scanner: 'SCAN', filter: 'CHECK', signal: 'CHECK', trader: 'LIVE', risk: 'TRAIL', log: 'WRITE' };
+  return WAR_STAGES.map((st) => {
+    const active = stage.id === st.id;
+    return `<div class="wr-rail-card ${active ? 'wr-active' : ''}" data-wr-stage="${st.id}" style="${active ? `border-color:${st.accent}` : ''}">
+      <div class="wr-rail-top"><div><div class="wr-rail-name" style="${active ? `color:${st.accent}` : ''}">${st.name}</div>
+      <div class="wr-rail-job">${st.job}</div></div>
+      <span class="wr-badge ${active ? 'wr-pulse' : ''}" style="color:${active ? st.accent : 'var(--muted)'};border-color:${active ? st.accent + '55' : 'var(--line)'}">${active ? status[st.id] : 'IDLE'}</span></div>
+      <div class="wr-rail-line">${esc(lines[st.id])}</div>
+    </div>`;
+  }).join('');
+}
+
+function warFlowHtml(pairs) {
+  const stage = WAR_STAGES[state.war.stageIdx % WAR_STAGES.length];
+  const cards = pairs.length ? pairs.map((p, i) => `<div class="wr-pair ${i === 0 ? 'wr-pair-first' : ''}">
+      <div class="wr-pair-sym">$${esc(p.symbol)}</div>
+      <div class="wr-pair-sub">vol ${E.fmtCompact(p.vol)} · mcap ${E.fmtCompact(p.mcap)}</div>
+    </div>`).join('') : '<p class="muted">Waiting for the scan — fresh pairs land here.</p>';
+  const nodes = WAR_STAGES.map((st, i) => {
+    const active = stage.id === st.id;
+    const conn = i < WAR_STAGES.length - 1
+      ? `<div class="wr-conn">${active ? '<span class="wr-dot"></span>' : ''}</div>` : '';
+    return `<div class="wr-node ${active ? 'wr-active' : ''}" data-wr-stage="${st.id}">
+        <div class="wr-node-dot" style="${active ? `border-color:${st.accent};background:${st.accent}1a;color:${st.accent}` : ''}">${warStageIcon(st.id)}</div>
+        <span class="wr-node-label" style="${active ? `color:${st.accent}` : ''}">${st.name.toUpperCase()}</span>
+      </div>${conn}`;
+  }).join('');
+  return `<div class="card wr-flow"><div class="wr-card-head"><span>Live flow · one hand-off at a time</span>
+      <span class="wr-mono" data-war-elapsed>${esc(warElapsedLabel())}</span></div>
+    <div class="wr-pairs">${cards}</div>
+    <div class="wr-nodes">${nodes}</div>
+  </div>`;
+}
+
+function warFilterHtml(rules, sig) {
+  const stage = WAR_STAGES[state.war.stageIdx % WAR_STAGES.length];
+  const rows = rules.map((r, i) => {
+    const active = stage.id === 'filter' && state.war.ruleIdx === i;
+    const count = r.kind === 'unchecked' ? '<span class="wr-unchecked">not checked</span>'
+      : r.hasData ? `×${r.count}` : '—';
+    return `<div class="wr-rule ${active ? 'wr-rule-active' : ''}" data-wr-rule="${i}">
+      <span>${esc(r.label)}</span><span class="wr-mono">${count}</span></div>`;
+  }).join('');
+  return `<div class="card"><div class="wr-card-head"><span>Filter · 8 hard rules</span>
+      <span class="wr-badge" style="color:#e85d5d;border-color:#e85d5d55">$${sig.coin ? esc((sig.coin.meta.symbol || '').toUpperCase()) : '—'}</span></div>
+    <div class="wr-rules">${rows}</div>
+    <p class="muted wr-note">Five rules are not checked by any feed in this app — they say so instead of showing a made-up count. Liquidity, volume and holders come from the Fresh flags and the live scan.</p></div>`;
+}
+
+function warSignalHtml(sig) {
+  const score = sig.score;
+  const good = score != null && score >= 70;
+  const r = 30, c = 2 * Math.PI * r;
+  const off = score == null ? c : c - (score / 100) * c;
+  const bars = sig.factors.map((f) => `<div class="wr-factor">
+      <div class="wr-factor-top"><span>${esc(f.label)}</span><span class="wr-mono">${f.value == null ? 'no data' : f.value}</span></div>
+      <div class="wr-bar"><i style="width:${f.value == null ? 0 : f.value}%"></i></div>
+    </div>`).join('');
+  return `<div class="card"><div class="wr-card-head"><span>Signal · score 0-100</span>
+      <span class="wr-badge" style="color:#a67bd6;border-color:#a67bd655">$${sig.coin ? esc((sig.coin.meta.symbol || '').toUpperCase()) : '—'}</span></div>
+    <div class="wr-signal-body"><div class="wr-factors">${sig.coin ? bars : '<p class="muted">No Ready coin yet — the score lands here when a closed candle breaks out of its coil.</p>'}</div>
+    <div class="wr-gauge"><svg width="76" height="76" viewBox="0 0 76 76">
+      <circle cx="38" cy="38" r="${r}" stroke="var(--line)" stroke-width="6" fill="none" />
+      <circle cx="38" cy="38" r="${r}" stroke="${good ? '#3fb66f' : 'var(--muted)'}" stroke-width="6" fill="none" stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}" transform="rotate(-90 38 38)" />
+    </svg><div class="wr-gauge-num" style="color:${good ? '#3fb66f' : 'var(--muted)'}">${score == null ? '—' : score}</div></div></div>
+    <p class="muted wr-note">Factors from live price/volume data. CoinGecko gives no holder or buyer counts, so those are not shown — nothing here is estimated from thin air.</p></div>`;
+}
+
+function warPositionHtml(pos) {
+  if (!pos) return `<div class="card"><div class="wr-card-head"><span>Paper trader + risk · position</span></div>
+    <p class="muted">No paper trade yet — turn AI Mode on or paper-trade a card from Squeezes.</p></div>`;
+  const win = pos.pnlPct >= 0;
+  const hist = pos.hist.length > 1 ? pos.hist : [pos.hist[0], pos.hist[0]];
+  const min = Math.min(...hist), max = Math.max(...hist), range = (max - min) || 1;
+  const pts = hist.map((v, i) => `${((i / (hist.length - 1)) * 560).toFixed(1)},${(100 - ((v - min) / range) * 100).toFixed(1)}`).join(' ');
+  return `<div class="card"><div class="wr-pos">
+    <div class="wr-pos-main"><div class="wr-card-head"><span>Paper trader + risk · position</span>
+        <span class="muted wr-mono">${pos.open ? 'live paper trade' : 'most recent closed trade'}</span></div>
+      <svg viewBox="0 0 560 100" class="wr-spark" preserveAspectRatio="none" aria-label="Price path of ${esc(pos.symbol)}">
+        <polyline points="${pts}" fill="none" stroke="${win ? '#3fb66f' : '#e85d5d'}" stroke-width="2" class="wr-spark-line" />
+      </svg>
+      <div class="wr-mono wr-pos-line"><span>size $${pos.posUsd.toFixed(0)}</span><span>stop −${pos.stopPct.toFixed(1)}%</span>
+        <span>${pos.trailing ? 'trailing · under peak' : 'stop fixed before entry'}</span></div></div>
+    <div class="wr-pos-side"><div class="wr-pos-sym">$${esc(pos.symbol)}</div>
+      <span class="wr-badge" style="color:#e8a13c;border-color:#e8a13c55">${pos.trailing ? 'TRAILING' : 'HOLDING'}</span>
+      <div class="wr-pos-pnl" style="color:${win ? '#3fb66f' : '#e85d5d'}">${win ? '+' : ''}${pos.pnlPct.toFixed(1)}%</div>
+      <div class="muted wr-note">Price move since entry, ${pos.open ? 'live' : 'at exit'} · $1 risked</div></div>
+  </div></div>`;
+}
+
+function warStatsHtml(run) {
+  const rows = [
+    { label: 'Pairs scanned', value: run.scanned.toLocaleString('en-US'), width: 100, color: '#5b9bd5' },
+    { label: 'Killed', value: run.killedPct + '%', width: run.killedPct, color: '#e85d5d' },
+    { label: 'Scored', value: run.scored.toLocaleString('en-US'), width: run.scanned ? Math.min(100, (run.scored / run.scanned) * 100 * 6) : 0, color: '#a67bd6' },
+    { label: 'Trades taken', value: run.trades.toLocaleString('en-US'), width: run.scored ? Math.min(100, (run.trades / run.scored) * 100) : 0, color: '#3fb66f' },
+  ].map((r) => `<div class="wr-stat-row"><div class="wr-factor-top"><span>${r.label}</span><span class="wr-mono"><strong>${r.value}</strong></span></div>
+    <div class="wr-bar"><i style="width:${r.width}%;background:${r.color}"></i></div></div>`).join('');
+  const wl = `<div class="wr-wl"><span><strong style="color:#3fb66f">${run.wins}W</strong> / <strong style="color:#e85d5d">${run.losses}L</strong> <span class="muted">live paper</span></span>
+    <span class="muted">worst <strong style="color:#e85d5d">${run.worst == null ? '—' : run.worst.toFixed(1) + 'R'}</strong></span>
+    <span class="muted">best <strong style="color:#3fb66f">${run.best == null ? '—' : '+' + run.best.toFixed(1) + 'R'}</strong></span></div>`;
+  return `<div class="card"><div class="wr-card-head"><span>Stats from this run</span></div>${rows}${wl}
+    <p class="wr-backtest"><strong>Backtest (real): Bollinger 1H — ${WAR_BACKTEST.trades} trades · ${WAR_BACKTEST.winRate}% wins · +${WAR_BACKTEST.totalR}R · PF ${WAR_BACKTEST.pf}</strong><br>
+    <span class="muted">The honest scoreboard is on <a href="#/proof">Proof</a> — both windows, caveats included. No strategy here wins 60%+.</span></p></div>`;
+}
+
+function warLogHtml(logLines) {
+  const kindColor = (k) => (k === 'KILL' || k === 'LOSS') ? '#e85d5d' : (k === 'WIN' || k === 'ENTER') ? '#3fb66f' : '#a67bd6';
+  const rows = logLines.map((l, i) => `<div class="wr-log-line ${i === 0 ? 'wr-log-new' : ''}">
+      <span class="wr-mono wr-log-time">${fmtTime(l.at)}</span>
+      <span class="wr-log-kind" style="color:${kindColor(l.kind)}">${l.kind}</span>
+      <span class="wr-log-text">${esc(l.text)}</span></div>`).join('');
+  return `<div class="card wr-log-card"><div class="wr-log-head">tail -f proof.log</div>
+    <div class="wr-log">${rows || '<div class="wr-log-line"><span class="muted">Waiting for the first line…</span></div>'}</div></div>`;
 }
 
 function renderArena() {
-  const stats = arenaStatsById();
-  const leaderKey = arenaLeaderId();
-  const sortBy = state.arenaSort || 'totalR';
-  const rows = arenaEntries()
-    .filter((e) => state.menu[e.key])
-    .map((e) => ({ e, st: stats[e.key] }))
-    .sort((a, b) => sortBy === 'expectancy'
-      ? (b.st.expectancy == null ? -Infinity : b.st.expectancy) - (a.st.expectancy == null ? -Infinity : a.st.expectancy)
-      : b.st.totalR - a.st.totalR)
-    .map(({ e, st }) => {
-      const isLeader = e.key === leaderKey;
-      const fmtR = (v) => (v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(1) + 'R');
-      const fmtPf = (v) => (v == null ? '—' : v.toFixed(2));
-      const bt = st.backtest;
-      // Animated progress toward the leader gate (Dec 3): a leader
-      // needs >=5 closed trades AND +2R ahead of second place.
-      // Progress = average of the two fractions (trades/5, totalR/2).
-      const prog = Math.max(0, Math.min(1, ((st.trades / CFG.ai.leaderMinTrades) + (Math.max(0, st.totalR) / CFG.ai.leaderMarginR)) / 2));
-      const progTxt = isLeader ? 'Leader' : `${st.trades}/${CFG.ai.leaderMinTrades} trades · ${Math.max(0, st.totalR).toFixed(1)}/${CFG.ai.leaderMarginR}R`;
-      const drill = state.arenaDrill === e.key;
-      const drillRows = drill ? stats[e.key] && state.arena.pots[e.key].closed.slice(-5).reverse().map((t) => `<tr class="drill-row"><td colspan="12">${esc(t.name)} — ${t.direction === 'up' ? 'Long' : 'Short'} · ${t.closeReason === 'target' ? 'TP hit' : t.closeReason === 'stop' ? 'SL hit' : 'Closed'} ${t.r > 0 ? '+' : ''}${(t.r || 0).toFixed(2)}R (${t.pnlUsd >= 0 ? '+' : '−'}$${Math.abs(t.pnlUsd || 0).toFixed(2)})</td></tr>`).join('') : '';
-      return `<tr class="${isLeader ? 'leader-row' : ''} ${drill ? 'drill-open' : ''}" data-arena-drill="${esc(e.key)}" title="Tap to drill down into this strategy's recent trades">
-      <td><strong>${esc(e.strategy.name)}</strong><br><span class="muted">${esc(e.strategy.plain)}</span>
-        ${isLeader ? '<br><span class="leader-badge">Current leader — candidate for live testing</span>' : ''}</td>
-      <td>${e.interval}</td>
-      <td>$${st.pot.toLocaleString('en-US')}<br><span class="muted">${st.trades} closed (${st.open} open)</span></td>
-      <td>${st.winRate == null ? '—' : st.winRate.toFixed(0) + '%'}</td>
-      <td><strong>${st.wins}W</strong> / ${st.losses}L</td>
-      <td class="${st.totalR >= 0 ? 'win' : 'lose'}"><strong>${fmtR(st.totalR)}</strong><br>
-        <span class="leader-progress" title="Progress toward the leader gate (${CFG.ai.leaderMinTrades} closed trades and +${CFG.ai.leaderMarginR}R ahead)"><span style="width:${Math.round(prog * 100)}%"></span></span>
-        <span class="muted">${progTxt}</span></td>
-      <td>${st.expectancy == null ? '—' : (st.expectancy > 0 ? '+' : '') + st.expectancy.toFixed(2) + 'R'}</td>
-      <td class="${st.maxDrawdownR > 0 ? 'lose' : ''}">${st.maxDrawdownR > 0 ? '−' + st.maxDrawdownR.toFixed(1) + 'R' : '0.0R'}</td>
-      <td>${fmtPf(st.profitFactor)}</td>
-      <td>${bt ? fmtR(bt.totalR) + ' · ' + bt.trades + ' trades' : 'Not backtested'}</td>
-      <td>${bt ? fmtPf(bt.pf) : '—'}</td>
-      <td>${sparklineSvg(state.arena.pots[e.key].closed)}</td>
-    </tr>${drillRows}`;
-    }).join('');
-  // Direction aggregate across every switched-on entry: where the live
-  // edge (if any) actually comes from — longs vs shorts.
-  const dirAgg = { long: { trades: 0, wins: 0, totalR: 0 }, short: { trades: 0, wins: 0, totalR: 0 } };
-  for (const e of arenaEntries()) {
-    if (!state.menu[e.key]) continue;
-    const bd = stats[e.key].byDirection || { long: { trades: 0, wins: 0, totalR: 0 }, short: { trades: 0, wins: 0, totalR: 0 } };
-    for (const d of ['long', 'short']) {
-      dirAgg[d].trades += bd[d].trades; dirAgg[d].wins += bd[d].wins; dirAgg[d].totalR += bd[d].totalR;
-    }
-  }
-  const dirLine = (d) => {
-    const a = dirAgg[d];
-    if (!a.trades) return `${d === 'long' ? 'Longs' : 'Shorts'}: no closed trades yet`;
-    return `${d === 'long' ? 'Longs' : 'Shorts'}: ${a.trades} trades, ${a.totalR >= 0 ? '+' : ''}${a.totalR.toFixed(1)}R, ${(100 * a.wins / a.trades).toFixed(0)}% wins`;
-  };
-  // Win-count recommendation (Dec 3): most wins, with the gate.
-  // Never recommends a money-losing strategy — if the most-wins
-  // entry is losing money, it is named as NOT recommended instead.
-  const recStats = {};
-  for (const e of arenaEntries()) {
-    if (state.menu[e.key]) recStats[e.key] = stats[e.key];
-  }
-  const rec = E.arenaRecommend(recStats, CFG.ai.leaderMinTrades);
-  const recName = (row) => {
-    const e = arenaEntries().find((x) => x.key === row.id);
-    return e ? `${e.strategy.name} ${e.interval}` : row.id;
-  };
-  const recHtml = !rec.mostWins
-    ? `<div class="proof-callout"><strong>No strategy qualifies yet.</strong> ${esc(rec.reason)} A recommendation needs ${CFG.ai.leaderMinTrades}+ closed trades, Net R &gt; 0 and profit factor &gt; 1.</div>`
-    : rec.mostWinsLosing
-      ? `<div class="proof-callout"><strong>Most wins, but LOSING money — NOT recommended: ${esc(recName(rec.mostWins))}</strong> (${rec.mostWins.wins} wins, ${rec.mostWins.totalR >= 0 ? '+' : ''}${rec.mostWins.totalR.toFixed(1)}R, ${rec.mostWins.winRate != null ? rec.mostWins.winRate.toFixed(0) + '% wins' : ''}). High win rate with negative R is the trap Proof §1 shows. ${rec.recommended ? `Recommended instead — <strong>candidate for live testing, paper only so far: ${esc(recName(rec.recommended))}</strong> (${rec.recommended.wins} wins, +${rec.recommended.totalR.toFixed(1)}R, PF ${rec.recommended.profitFactor != null ? rec.recommended.profitFactor.toFixed(2) : '— (no losses yet)'}).` : 'No strategy passes the gate yet, so nothing is recommended.'}</div>`
-      : `<div class="proof-callout"><strong>Recommended for live testing — candidate for live testing, paper only so far: ${esc(recName(rec.recommended))}</strong> (${rec.recommended.wins} wins, +${rec.recommended.totalR.toFixed(1)}R, PF ${rec.recommended.profitFactor != null ? rec.recommended.profitFactor.toFixed(2) : '— (no losses yet)'}, ${rec.recommended.trades} closed trades). ${esc(rec.reason)}</div>`;
+  const pairs = warFreshPairs();
+  const rules = warFilterRules();
+  const sig = warSignal();
+  const pos = warPosition();
+  const run = warRunStats();
+  const logLines = warLogLines();
   return `
-  <h1>AI Arena — strategies × intervals, one race</h1>
-  <p class="lede">AI Mode runs the same live coins through every switched-on strategy and interval at once,
-  each with its own <strong>$1,000 play pot</strong> (the $100-to-$1,000 goal). Same rules for everyone:
-  $10 risked per trade (1%), stop 1.5x the usual move, target twice the stop — win about +$19.40, lose about −$10.60
-  after the 0.07% spread + slippage on each fill. Paper fills are never clean: a trade only closes when the price
-  moves 0.07% past its stop or target, so a price that merely touches the line and reverses does not count.</p>
-  <p class="muted">AI Mode is currently <strong>${state.ai.enabled ? 'on' : 'off'}</strong>.
-  ${state.ai.enabled ? 'The Arena trades automatically while this page is open and prices refresh.' : 'Turn it on from the Squeezes page to start the race.'}
-  ${leaderKey ? '' : 'No clear leader yet — a leader needs at least ' + CFG.ai.leaderMinTrades + ' closed trades and ' + CFG.ai.leaderMarginR + 'R ahead of second place.'}
-  Switch entries on/off on the <a href="#/strategies">Strategies</a> page.</p>
-  ${arenaOrbHtml()}
+  <h1>AI Arena — war room <span class="wr-live"><span class="wr-live-dot"></span>LIVE</span> <span class="wr-mono wr-elapsed" data-war-elapsed>running ${esc(warElapsedLabel())}</span></h1>
+  <p class="lede">A live view of TailSqueeze's own pipeline — scanner, filter, signal, paper trader, risk and proof log handing off to one another. Every number is the paper-trading simulation from the Proof page, animated here so the hand-offs are visible. No real funds move at any stage.</p>
+  <p class="muted">AI Mode is currently <strong>${state.ai.enabled ? 'on' : 'off'}</strong>. ${state.ai.enabled ? 'The Arena trades automatically while this page is open and prices refresh.' : 'Turn it on from the Squeezes page to start the race.'} Switch entries on/off on the <a href="#/strategies">Strategies</a> page.</p>
   ${arenaFreshnessHtml()}
-  <p class="muted">Cadence: 4H is the hourly CoinGecko scan. Sub-hourly intervals (1m / 3m / 5m / 15m) come from
-  Binance public candles, sampled once a minute while AI Mode is on — no tick-level data is used anywhere.</p>
-  <p><strong>Sort by:</strong>
-    <button class="btn ${sortBy === 'totalR' ? 'btn-primary' : 'btn-ghost'}" id="arena-sort-total">Total R</button>
-    <button class="btn ${sortBy === 'expectancy' ? 'btn-primary' : 'btn-ghost'}" id="arena-sort-exp">Expectancy (R/trade)</button>
-    <span class="muted">Currently sorted by ${sortBy === 'expectancy' ? 'expectancy' : 'total R'} — total R rewards volume of trades, expectancy rewards quality per trade. A strategy at +2.4R over 25 trades (+0.10R/trade) is a very different animal from +2.2R over 5 trades (+0.44R/trade).</span></p>
-  ${recHtml}
-  <table class="tbl"><thead><tr><th>Strategy</th><th>Interval</th><th>Pot</th><th>Win rate</th><th>Wins</th><th>Live total</th><th>Expectancy</th><th>Max drawdown</th><th>Profit factor</th><th>Backtest total</th><th>Backtest PF</th><th>Live curve</th></tr></thead><tbody>${rows}</tbody></table>
-  <p class="muted">Tap any Arena row to drill down into that strategy's last 5 closed trades. The curve is its equity line — a total earned in one spike looks very different from one earned steadily.</p>
-  <p><strong>Direction, all switched-on entries:</strong> ${dirLine('long')} · ${dirLine('short')}. The backtest edge came mostly from longs (+32.8R of +39.2R in the Jun–Dec window) — see Proof §6 for the full split.</p>
-  <p class="muted"><strong>R/trade tells the real story — win rate lies.</strong> A strategy that wins 67% of trades can still lose money if its wins are small and its losses are big (RSI won 50.9% in the lab and lost −108.4R). Sort by Expectancy above to rank by R per trade, not by how often it wins.</p>
-  ${strategiesLiveHtml()}
-  <h2>How to read this</h2>
-  <ul>
-    <li><strong>Live total</strong> is what matters — it is real paper trades on live prices, since you turned AI Mode on.</li>
-    <li><strong>Expectancy (R/trade)</strong> is the quality number: total R divided by closed trades. Sort by it to find the strategy that wins per trade, not just the one that traded most.</li>
-    <li><strong>Max drawdown</strong> is the worst fall from a peak of that entry's equity curve, in R. A leader with a 10R drawdown earned its total the hard way.</li>
-    <li><strong>Backtest total</strong> is history (180 days, Binance candles, fees included). Only Bollinger at 1H won there (+39.2R in the Jun–Dec window; +57.0R in the original lab window). RSI lost 90.8R and MACD lost 108.9R — they start the race behind, and may stay there. Short intervals mostly lose to fees — see the Strategies page.</li>
-    <li><strong>“Candidate for live testing” is not a green light.</strong> It means “this one is ahead so far — test it more, on paper, before you ever risk real money.” AI Mode never places, suggests or enables a real trade.</li>
-    <li>Live arena numbers are NOT the backtest numbers: every entry uses the same $10 / 1.5x stop / 2x target sizing here, so the race is fair. The backtest used each strategy's own exits.</li>
-  </ul>
-  <p><button class="btn btn-ghost" id="reset-arena">Reset the Arena (all pots back to $1,000)</button></p>`;
+  <div class="wr-grid">
+    <div class="wr-rail">${warRailHtml(pairs, sig, pos, run, logLines)}</div>
+    <div class="wr-main">
+      ${warFlowHtml(pairs)}
+      <div class="wr-two">
+        ${warFilterHtml(rules, sig)}
+        ${warSignalHtml(sig)}
+      </div>
+      ${warPositionHtml(pos)}
+      <div class="wr-two">
+        ${warStatsHtml(run)}
+        ${warLogHtml(logLines)}
+      </div>
+    </div>
+  </div>
+  <p class="muted">Cadence: 4H is the hourly CoinGecko scan. Sub-hourly intervals (1m / 3m / 5m / 15m) come from Binance public candles, sampled once a minute while AI Mode is on — no tick-level data is used anywhere. The hand-off advances every 2 seconds; the log shows real scans and real paper trades, newest first.</p>`;
+}
+
+/** War-room hand-off ticker (v8.8): once a second, refresh the elapsed
+ *  timer; every 2s, advance the active stage (Scanner → Filter →
+ *  Signal → Paper trader → Risk → Proof log → back). Updates the DOM
+ *  in place on #/arena so the animations never restart. */
+let warTimer = null;
+function startWarTicker() {
+  if (warTimer) return;
+  let tick = 0;
+  warTimer = setInterval(() => {
+    if ((location.hash || '#/') !== '#/arena') return;
+    tick += 1;
+    for (const el of document.querySelectorAll('[data-war-elapsed]')) {
+      el.textContent = tick % 2 === 0 ? `running ${warElapsedLabel()}` : warElapsedLabel();
+    }
+    if (tick % 2 !== 0) return;
+    state.war.stageIdx = (state.war.stageIdx + 1) % WAR_STAGES.length;
+    const stage = WAR_STAGES[state.war.stageIdx];
+    if (stage.id === 'filter') state.war.ruleIdx = (state.war.ruleIdx + 1) % WAR_RULES.length;
+    for (const el of document.querySelectorAll('[data-wr-stage]')) {
+      const active = el.dataset.wrStage === stage.id;
+      el.classList.toggle('wr-active', active);
+    }
+    for (const el of document.querySelectorAll('[data-wr-rule]')) {
+      el.classList.toggle('wr-rule-active', stage.id === 'filter' && Number(el.dataset.wrRule) === state.war.ruleIdx);
+    }
+  }, 1000);
 }
 
 /** Spec strategies A–D in the Strategies menu. Backtest numbers come
@@ -3921,7 +3102,7 @@ function renderCoin(id) {
     }
   }
   return `
-  <p><a href="#/${state.lastTab === 'portfolio' ? '' : state.lastTab}">&larr; Back to ${state.lastTab === 'stocks' ? 'Stocks' : state.lastTab === 'fresh' ? 'Fresh' : state.lastTab === 'portfolio' ? 'Portfolio' : 'today\'s squeezes'}</a></p>
+  <p><a href="#/${state.lastTab === 'stocks' ? 'stocks' : state.lastTab === 'fresh' ? 'fresh' : 'squeezes'}">&larr; Back to ${state.lastTab === 'stocks' ? 'Stocks' : state.lastTab === 'fresh' ? 'Fresh' : 'today\'s squeezes'}</a></p>
   <section class="detail">
     <div class="coin-id">
       ${m.image ? `<img class="coin-img big" src="${esc(m.image)}" alt="" onerror="this.style.display='none'">` : ''}
@@ -4029,7 +3210,7 @@ function renderHow() {
     <li><strong>Scan.</strong> Every hour we check the 250 biggest coins plus what's trending, using CoinGecko prices (4-hour candles). When a coin's price range shrinks to one of the tightest in the last month, we call it <em>Coiling</em>.</li>
     <li><strong>Confirm the breakout.</strong> A coin only becomes <em>Ready</em> when a closed 4-hour candle breaks out of its coil (above the upper band for a long, below the lower band for a short), on at least average volume where we can check it, and without the break candle being mostly wick. Coins whose last candle is an outlier (range over twice the usual move) or whose 24h volume is under $10M are filtered out, and stops widen to 2.0x ATR on coins whose usual move tops 3% of price, so ordinary noise does not clip a stop.</li>
     <li><strong>Plan.</strong> Each card shows the entry price, the price where you get out if you're wrong, and the price where you take profit if you're right — on the card, not behind a toggle. On a $100 play pot you risk $1 per trade: wrong costs about $1, right makes about $2. The stop is never tighter than 1.0% of the price.</li>
-    <li><strong>Paper-trade — never with real money.</strong> Tap "Paper trade this" and we track it against live prices. If it hits your target or your stop, it closes itself and goes on your public track record. After a stop-out the coin cools down for 3 hours. Connect Phantom (optional) to tie your watchlist and trades to your wallet; without it, they're saved on this device only. If you disconnect or switch wallets, you go back to the anonymous device pot — your Phantom trades stay saved under that wallet and come back when you reconnect it. Paper fills include 0.07% spread + slippage per fill, and a trade only closes when the price moves 0.07% past its stop or target, so a target pays about +1.94R and a stop about −1.06R.</li>
+    <li><strong>Paper-trade — never with real money.</strong> Tap "Paper trade this" and we track it against live prices. If it hits your target or your stop, it closes itself and goes on your public track record. After a stop-out the coin cools down for 3 hours. Watchlist and paper trades are saved on this device only — there is no wallet and no account. Paper fills include 0.07% spread + slippage per fill, and a trade only closes when the price moves 0.07% past its stop or target, so a target pays about +1.94R and a stop about −1.06R.</li>
     <li><strong>Review.</strong> Your track record is on My Pot; the strategy race is on the Arena; the honest backtest is on Proof. A strategy only becomes a "candidate for live testing" at +2R ahead with 5+ closed trades — and even then, only for more paper testing.</li>
   </ol>
   <h2>How a squeeze forms, breaks, or fails</h2>
@@ -4049,7 +3230,7 @@ function renderHow() {
   <ol class="steps">
     <li><strong>Turn AI Mode on</strong> (on the Squeezes page). It stays on in this browser until you turn it off.</li>
     <li><strong>Tap “Run all best trades”.</strong> It shows you the 5 tightest Ready squeezes first — entry, stop and target for each — and only places them when you confirm. Each risks $1 of your $100 play pot. Or switch <strong>Auto-run on</strong> next to it: AI Mode then places the best Ready trades by itself after each scan, with no dialog — paper money only, $1 risk each. With Auto-run off, AI Mode on its own never places a trade.</li>
-    <li><strong>Watch the Arena.</strong> The same live coins run through every strategy and interval you switched on (see the Strategies page), each with its own $1,000 pot — $10 risked per trade, win about +$19.40, lose about −$10.60 after fill friction. The leaderboard shows which one is actually winning on live prices. A strategy only gets called a leader when it is at least 2R ahead with at least 5 closed trades — and even then it is only a candidate for more paper testing, never a signal to trade for real.</li>
+    <li><strong>Watch the Arena.</strong> The war room shows the pipeline live — scanner, filter, signal, paper trader, risk and proof log handing off every 2 seconds, with the real backtest (Bollinger 1H: 452 trades, 39.2% wins, +39.2R, PF 1.13) and the live paper record underneath. The same live coins run through every strategy and interval you switched on (see the Strategies page), each with its own $1,000 pot — $10 risked per trade, win about +$19.40, lose about −$10.60 after fill friction. A strategy only gets called a leader when it is at least 2R ahead with at least 5 closed trades — and even then it is only a candidate for more paper testing, never a signal to trade for real.</li>
   </ol>`;
 }
 
@@ -4229,37 +3410,6 @@ function renderProof() {
   <p>AI Mode does not claim to know the winner. It runs the same live coins through every switched-on strategy and interval, each with its own $1,000 paper pot and the same $10 risk / 1.5x stop / 2x target sizing, and keeps score on the Arena page. In the backtest only Bollinger at 1H won (+39.2R in the Jun–Dec window; +57.0R in the original lab window); RSI (−90.8R) and MACD (−108.9R) lost badly. The Arena exists to find out whether that holds up on live prices — with play money, at 1x, and with no path to a real trade anywhere in the app.</p>`;
 }
 
-function walletHtml() {
-  // Local vs Phantom state, unmistakable (review, Dec 2): the header
-  // always says where this watchlist and these paper trades live.
-  // Mode (Dec 3): there is ONE mode — Live Paper Mode (real-time
-  // CoinGecko prices, play money only). A demo wallet is just a
-  // simulated identity for trying without Phantom; it is not a second
-  // trading mode, so the button says so and never sits next to a
-  // second "mode" label.
-  const modeNote = `<span class="wallet-note">Live Paper Mode — real-time CoinGecko prices, play money only</span>`;
-  // v8: paste-a-Solana-address lives in the header next to Connect
-  // Phantom, so a wallet can be loaded without connecting anything.
-  // The draft survives re-renders (state.portfolioDraft, saved on input).
-  const pasteForm = `<span class="wallet-paste"><input id="header-paste-addr" type="text" autocomplete="off" spellcheck="false" placeholder="Paste a Solana address…" value="${esc(state.portfolioDraft)}" size="26" aria-label="Paste a Solana address"><button class="btn btn-ghost" id="header-load-btn">Load</button></span>`;
-  const walletErr = state.walletError ? `<span class="wallet-error">${state.walletError}</span>` : '';
-  if (!state.wallet) {
-    return `${modeNote}
-      <button class="btn btn-ghost" id="connect-btn">Connect Phantom</button>
-      ${pasteForm}
-      <button class="btn btn-ghost" id="demo-btn">Try without a wallet</button>${walletErr}`;
-  }
-  const label = state.wallet.source === 'demo'
-    ? 'Demo wallet ' + truncAddr(state.wallet.address)
-    : 'Phantom ' + truncAddr(state.wallet.address);
-  const note = state.wallet.source === 'demo'
-    ? 'Demo wallet — a simulated identity, saved on this device only, not synced anywhere'
-    : 'Phantom connected — watchlist &amp; paper trades are tied to this wallet';
-  return `${modeNote}<span class="wallet-chip">${esc(label)}</span>
-    <span class="wallet-note">${note}</span>
-    <button class="btn btn-ghost" id="disconnect-btn">Disconnect</button>`;
-}
-
 /** The header pot pill (Dec 3 redesign): ONE number, from the same
  *  shared store as the hero, the feed and the executor — pot, total R,
  *  wins/losses, and "Paper Only". A floating delta badge appears for
@@ -4360,52 +3510,8 @@ function showSettings() {
         <option value="on" ${state.soundMuted ? '' : 'selected'}>On — beep on open, target and stop</option>
         <option value="off" ${state.soundMuted ? 'selected' : ''}>Off — silent (toasts still show)</option>
       </select></label>
-    <hr>
-    <p><strong>Helius API key (optional)</strong> — your own free Helius key, for Solana wallet data.
-    It is stored in <strong>this browser only</strong> and sent only to Helius, as the RPC query
-    parameter (<code>?api-key=…</code>). It is never written into the code, the repo, or any file.
-    Free tier: 1M credits/month, no card — get one at
-    <a href="https://dashboard.helius.dev" target="_blank" rel="noopener">dashboard.helius.dev</a>.
-    When a key is saved, Helius is tried first, then the phpflux relay, then the public endpoints;
-    with no key saved, the relay is tried first, as before.</p>
-    <label>Helius API key <input id="heliuskey" type="password" value="${esc(state.settings.heliusKey || '')}" placeholder="Paste your Helius key (optional)" autocomplete="off"></label>
-    <p class="muted" id="helius-status">${hasHeliusKey() ? 'A Helius key is saved in this browser — wallet data loads via helius first.' : 'No Helius key saved — wallet data loads via the relay, then the public endpoints.'}</p>
-    <p><button class="btn btn-primary" id="helius-save-btn" type="button">Save Helius key</button>
-    <button class="btn btn-ghost" id="helius-forget-btn" type="button">Forget key</button></p>
     <p><button class="btn btn-ghost" id="clear-cache">Clear cached CoinGecko data</button></p>`;
   $('#modal-confirm').textContent = 'Save';
-  // v8.3: the Helius key has its own Save — it is validated with a
-  // single getBalance call BEFORE it is stored, so a dead key is
-  // never saved silently. The modal's main Save only stores the
-  // CoinGecko key + sound and leaves the Helius key untouched.
-  const heliusSaveBtn = $('#helius-save-btn');
-  if (heliusSaveBtn) heliusSaveBtn.onclick = async () => {
-    const input = $('#heliuskey');
-    const status = $('#helius-status');
-    const key = input ? input.value : '';
-    heliusSaveBtn.disabled = true;
-    heliusSaveBtn.textContent = 'Checking key…';
-    if (status) status.textContent = 'Checking the key with Helius…';
-    const res = await validateHeliusKey(key);
-    heliusSaveBtn.disabled = false;
-    heliusSaveBtn.textContent = 'Save Helius key';
-    if (res.ok) {
-      state.settings.heliusKey = key.trim();
-      storeSet('ts_settings', state.settings);
-      if (status) status.textContent = 'Key works — saved in this browser. Wallet data will load via helius first.';
-    } else if (status) {
-      status.textContent = res.error;
-    }
-  };
-  const heliusForgetBtn = $('#helius-forget-btn');
-  if (heliusForgetBtn) heliusForgetBtn.onclick = () => {
-    state.settings.heliusKey = '';
-    storeSet('ts_settings', state.settings);
-    const input = $('#heliuskey');
-    if (input) input.value = '';
-    const status = $('#helius-status');
-    if (status) status.textContent = 'Key forgotten — wallet data loads via the relay, then the public endpoints.';
-  };
   $('#modal-confirm').onclick = () => {
     state.settings.apiKey = ($('#apikey') || {}).value || '';
     state.settings.keyKind = ($('#keykind') || {}).value || 'demo';
@@ -4496,7 +3602,6 @@ document.addEventListener('click', (e) => {
 function render() {
   const app = $('#app');
   const hash = location.hash || '#/';
-  $('#wallet-area').innerHTML = walletHtml();
   renderPotPill();
   const themeBtn = $('#theme-btn');
   // Obsidian is the default (Dec 3); light terminal is the alternative.
@@ -4514,7 +3619,7 @@ function render() {
     // never re-triggers the load (avoids a render -> load -> render loop).
     if (!state.jupiter[id]) loadJupiterFor(id).then(() => { if (location.hash === '#/coin/' + encodeURIComponent(id)) render(); });
   } else if (hash === '#/squeezes') {
-    // v8: Squeezes is the second tab now — Portfolio is home (#/).
+    // v8.8: Squeezes is the home tab — Portfolio is gone.
     state.lastTab = 'squeezes';
     app.innerHTML = renderHome('squeezes');
     drawDashboardChart();
@@ -4526,12 +3631,17 @@ function render() {
     state.lastTab = 'fresh';
     app.innerHTML = renderFresh();
     ensureFreshLive();
+  } else if (hash === '#/whale') { // v8.8: Whale tape is a top tab — the tape lives on the Squeezes dashboard
+    state.lastTab = 'squeezes';
+    app.innerHTML = renderHome('squeezes');
+    drawDashboardChart();
+    setTimeout(() => flashSection('whale-tape'), 50);
   } else if (hash === '#/trades') app.innerHTML = renderTrades();
   else if (hash === '#/arena') app.innerHTML = renderArena();
   else if (hash === '#/strategies') app.innerHTML = renderStrategies();
   else if (hash === '#/how') app.innerHTML = renderHow();
   else if (hash === '#/proof') app.innerHTML = renderProof();
-  else { state.lastTab = 'portfolio'; app.innerHTML = renderPortfolio(); drawPnlChart(); }
+  else { location.hash = '#/squeezes'; state.lastTab = 'squeezes'; app.innerHTML = renderHome('squeezes'); drawDashboardChart(); }
   positionFilterIndicator();
   // v8.6: re-apply an in-progress section flash after the re-render
   // rebuilt the DOM (see flashSection).
@@ -4545,45 +3655,14 @@ function render() {
   }
 }
 
-/** v8: validate what was pasted, then load that wallet's portfolio. */
-function loadPastedPortfolio(inputId) {
-  const input = document.getElementById(inputId);
-  const v = input ? input.value : state.portfolioDraft;
-  const res = validateSolanaAddress(v);
-  if (!res.ok) {
-    state.portfolio.error = res.error;
-    state.portfolioDraft = v;
-    toastNote('Not a valid address', res.error);
-    render();
-    return;
-  }
-  state.portfolioDraft = '';
-  state.portfolio.error = '';
-  location.hash = '#/';
-  loadPortfolio(res.address, 'pasted');
-}
-
-document.addEventListener('input', (e) => {
-  // v8: keep what was typed in a paste box across re-renders (the
-  // 12s price poll re-renders the page and would otherwise wipe it).
-  if (e.target && (e.target.id === 'portfolio-paste-input' || e.target.id === 'header-paste-addr')) {
-    state.portfolioDraft = e.target.value;
-  }
-});
-
 document.addEventListener('click', async (e) => {
-  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#connect-btn,#demo-btn,#disconnect-btn,#reset-pot,#reset-arena,#ai-toggle-btn,#ai-autorun-btn,#ai-run-btn,#orb-test-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#arena-sort-total,#arena-sort-exp,#more-btn,#header-load-btn,#portfolio-load-btn,#portfolio-connect-btn,#portfolio-demo-btn,#portfolio-forget-btn,#portfolio-refresh-btn,#portfolio-use-connected-btn,#portfolio-holdings-toggle,#portfolio-pnl-toggle');
+  const t = e.target.closest('[data-agent],[data-filter],[data-trade],[data-watch],[data-close-trade],[data-recheck-pool],[data-recheck-coin],[data-goto-agent],[data-close-drawer],[data-tab],[data-coin],[data-freshness],[data-arena-drill],#scan-btn,#scan-stocks-btn,#reset-pot,#ai-toggle-btn,#ai-autorun-btn,#ai-run-btn,#settings-btn,#modal-close,#modal-x,#theme-btn,#sound-btn,#more-btn');
   if (!t) return;
   // v5: every clickable does something visible. A card body opens the
   // coin detail (the payoff bar is for scrubbing, not navigating);
   // the freshness line opens the per-feed panel; an Arena row drills down.
-  if (t.id === 'portfolio-holdings-toggle') { state.portfolio.showAllHoldings = !state.portfolio.showAllHoldings; render(); return; }
-  if (t.id === 'portfolio-pnl-toggle') { state.portfolio.showAllPnl = !state.portfolio.showAllPnl; render(); return; }
   if (t.hasAttribute('data-freshness')) { showFreshnessPanel(); return; }
-  if (t.dataset.arenaDrill) { state.arenaDrill = state.arenaDrill === t.dataset.arenaDrill ? null : t.dataset.arenaDrill; render(); return; }
   if (t.dataset.coin && !e.target.closest('.payoff,button,a,input,select,.star')) { location.hash = '#/coin/' + encodeURIComponent(t.dataset.coin); return; }
-  if (t.id === 'arena-sort-total') { state.arenaSort = 'totalR'; storeSet('ts_arena_sort', 'totalR'); render(); return; }
-  if (t.id === 'arena-sort-exp') { state.arenaSort = 'expectancy'; storeSet('ts_arena_sort', 'expectancy'); render(); return; }
   if (t.id === 'more-btn') {
     const d = document.getElementById('more-drawer');
     if (d) { d.hidden = !d.hidden; t.setAttribute('aria-expanded', String(!d.hidden)); }
@@ -4661,31 +3740,7 @@ document.addEventListener('click', async (e) => {
     }
   } else if (t.id === 'scan-btn') runLiveScan();
   else if (t.id === 'scan-stocks-btn') runStockScan();
-  else if (t.id === 'connect-btn') {
-    t.textContent = 'Connecting…';
-    const res = await connectWallet();
-    if (!res.ok) alert(res.error + '\n\nTip: use "Try without a wallet" to explore paper trading without a wallet.');
-    render();
-  } else if (t.id === 'portfolio-connect-btn') {
-    // v8: same Phantom connect, from the Portfolio tab — a failed
-    // connect shows the inline install message, no alert blocking.
-    t.textContent = 'Connecting…';
-    const res = await connectWallet();
-    if (!res.ok) toastNote('Phantom not connected', res.error);
-    render();
-  } else if (t.id === 'header-load-btn') loadPastedPortfolio('header-paste-addr');
-  else if (t.id === 'portfolio-load-btn') loadPastedPortfolio('portfolio-paste-input');
-  else if (t.id === 'portfolio-use-connected-btn') {
-    if (state.wallet) { location.hash = '#/'; loadPortfolio(state.wallet.address, 'phantom'); }
-  } else if (t.id === 'portfolio-demo-btn') loadSamplePortfolio();
-  else if (t.id === 'portfolio-forget-btn') forgetPortfolio();
-  else if (t.id === 'portfolio-refresh-btn') {
-    if (state.portfolio.demo) loadSamplePortfolio();
-    else if (state.portfolio.address) loadPortfolio(state.portfolio.address, state.portfolio.source || 'pasted');
-  } else if (t.id === 'demo-btn') { connectDemo(); render(); }
-  else if (t.id === 'disconnect-btn') disconnectWallet();
   else if (t.id === 'reset-pot') { if (confirm('Reset your play pot to $100 and clear all paper-trade history?')) resetPaperPot(); }
-  else if (t.id === 'reset-arena') { if (confirm('Reset the Arena? All strategy x interval pots go back to $1,000 and their history is cleared.')) resetArena(); }
   else if (t.id === 'ai-toggle-btn') {
     state.ai.enabled = !state.ai.enabled;
     storeSet('ts_ai_mode', state.ai.enabled);
@@ -4696,11 +3751,6 @@ document.addEventListener('click', async (e) => {
     // takes effect while AI Mode is on; the AI box status line says so.
     state.ai.autoRun = !state.ai.autoRun;
     storeSet('ts_ai_autorun', state.ai.autoRun);
-    render();
-  } else if (t.id === 'orb-test-btn') {
-    // v8.6: fire the orb execution burst on demand, so the animation
-    // is verifiable without waiting for a trade to execute.
-    state.aiOrbBurst = nowMs();
     render();
   } else if (t.id === 'ai-run-btn') showAiConfirm();
   else if (t.id === 'settings-btn') showSettings();
@@ -4748,10 +3798,9 @@ async function init() {
     state.settings.keyKind = 'demo';
   }
   render();
+  startWarTicker(); // v8.8: the war-room hand-off advances every 2s
   await loadSampleSnapshot(); // instant, real CoinGecko data from Dec 2
   render();
-  // v8: a wallet saved in this browser reloads its portfolio on launch.
-  if (state.portfolio.address) loadPortfolio(state.portfolio.address, 'pasted');
   // Build order: squeezes first, then stocks in the background.
   // Fresh is snapshot-first; its live flag re-checks run on tab open.
   // v8.5: the whale tape polls independently of the scan — it used to

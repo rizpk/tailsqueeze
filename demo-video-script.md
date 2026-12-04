@@ -1,6 +1,6 @@
 # Demo video script — TailSqueeze v8.4 (≤ 3:00, one take per section)
 
-**RE-RECORD (v8.4, Dec 3): the v7 video (2:53) is now two versions behind — it opens on the old Squeezes home and shows no P&L. v8.4 opens on the Portfolio tab, so the video must open there too. New first section (0:00–0:30) is the Portfolio tab: paste a wallet address (or tap "Try a demo wallet"), total value on top, allocation ring on the left, largest holdings on the right, and the estimated P&L table underneath — point at the per-token columns (Avg buy / First buy / Last sell / Realised / Unrealised) and say out loud that the P&L is an estimate from transaction history, never exact. New Arena beat (1:25–1:55): prices refresh every 12 seconds and flash green on an up tick, red on a down tick — wait for one flash on camera — and the AI robot orb in the centre pulses as the Arena scans. The Squeezes dashboard moves to second (0:30–0:50). Everything after that follows the v7 script, shifted ~30s; keep the total ≤ 3:00 by trimming the three-tabs pass to a quick mention. The footer shows v8.4 — point at it once so what you're watching is checkable against the repo.**
+**RE-RECORD (v8.8, Dec 4): the v7 video (2:53) is now four versions behind. v8.8 opens on the Squeezes tab (Portfolio/wallet is gone — no wallet section anywhere in the app), and the Arena is now the war room. New Arena beat (1:25–1:55): the pipeline hands off every 2 seconds — Scanner → Filter → Signal → Paper trader → Risk → Proof log — wait for the dot to travel the flow strip on camera; point at the Filter rules (five say "not checked" honestly) and the real backtest strip (452 trades, 39.2% wins, +39.2R, PF 1.13). The video opens on Squeezes (0:00–0:30): the 9-checks strip, the scan funnel, the market regime banner. Everything after that follows the v7 script, shifted ~30s; keep the total ≤ 3:00 by trimming the three-tabs pass to a quick mention. The footer shows v8.8 — point at it once so what you're watching is checkable against the repo.**
 
 Record the live deployed app (not localhost) in a real browser, **dark
 obsidian theme (default)** — the dark terminal look is the point; the
@@ -103,10 +103,8 @@ the floating delta badge next to the pot.
 > The strategy with the most wins but losing money gets named as NOT
 > recommended. Never the other way round."
 
-Show: the AI robot orb in the centre of the Arena (pulsing rings, scan lines — wait for a price flash: green ▲ on an up tick, red ▼ on a down tick, prices refresh every 12 seconds), then the Arena leaderboard (Expectancy + Max Drawdown columns, the
-win-count recommendation callout), scroll to Strategies Live (one
-open row, one closed record, one paused strategy with its reason),
-then the Strategies page toggles.
+Show: the Arena war room — the pipeline handing off every 2 seconds (wait for the dot to travel the flow strip), the Filter rules and the Signal gauge, then the Stats card with the real backtest (452 trades, 39.2% wins, +39.2R) and the proof log; prices refresh every 12 seconds and flash green ▲ on an up tick, red ▼ on a down tick.
+Then the Strategies page toggles.
 
 ## 1:55–2:30 — The three tabs (quick pass)
 > "The Squeezes tab is the core. Stocks does the same squeeze scan on

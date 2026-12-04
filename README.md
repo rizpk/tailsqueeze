@@ -9,14 +9,15 @@ paper trading only — no real money, ever, in this version.
 
 | Tab | What it does | Data |
 |---|---|---|
-| **Portfolio** (home) | Your wallet, read-only: paste any public Solana address (or connect Phantom) and see total value, allocation ring, largest holdings, and an **estimated** P&L from transaction history. Never moves money, never signs, never asks for a seed phrase. | Solana RPC `getBalance` + `getTokenAccountsByOwner` + `getSignaturesForAddress`, GeckoTerminal `token_price` |
-| **Squeezes** | Bollinger squeeze scanner on the 250 biggest coins + trending long-tail coins. 3 states only: **Coiling / Ready to move / Cooling off**. Each card: price, what usually happens next, entry, "if wrong you lose about $1", "if right you make about $2" on a $100 play pot. | CoinGecko `/coins/markets`, `/search/trending`, `/coins/{id}/ohlc` |
+| **Squeezes** (home) | Bollinger squeeze scanner on the 250 biggest coins + trending long-tail coins. 3 states only: **Coiling / Ready to move / Cooling off**. Each card: price, what usually happens next, entry, "if wrong you lose about $1", "if right you make about $2" on a $100 play pot. | CoinGecko `/coins/markets`, `/search/trending`, `/coins/{id}/ohlc` |
+| **AI Arena** | War room: the pipeline live — scanner, filter, signal, paper trader, risk and proof log handing off every 2 seconds, with the real backtest and the live paper record underneath. No wallet, no real money. | Current scan + paper pot + Bollinger backtest (452 trades, 39.2% wins, +39.2R, PF 1.13) |
+| **Proof** | The honest scoreboard: every strategy's backtest, caveats included. No strategy here wins 60%+. | Strategy lab, Binance candles, 180 days |
 | **Stocks** | Same squeeze engine, same cards, on tokenised US stocks that live on Solana (BackedFi xStocks: Tesla, Apple, Nvidia, SP500, Gold…). | CoinGecko `/coins/markets?category=xstocks-ecosystem`, `/coins/{id}/ohlc` |
 | **Fresh** | Brand-new Solana launches (GeckoTerminal new pools) + trending coins, with **3 safety flags up front**: Liquidity (pooled money), Top holders (top-10 share via Solana RPC), Volume (24h trading + volume/market-cap sanity). Flags are a smell test, never a fake Pass — a check that cannot run shows **Unknown**. | GeckoTerminal new pools + token, Solana RPC `getTokenLargestAccounts`, CoinGecko markets |
 
-Shared across tabs: the same Bollinger engine, the same Phantom wallet
-connect (watchlist + paper trades tied to the wallet), the same $100 paper
-pot with automatic TP/SL tracking, and the same read-only Jupiter swap preview.
+Shared across tabs: the same Bollinger engine, the same $100 paper
+pot with automatic TP/SL tracking (saved on this device only — no wallet,
+no account), and the same read-only Jupiter swap preview.
 
 ## Run it
 
@@ -37,8 +38,8 @@ toggle in the header restores the earlier locked scheme):
 - **Hero:** paper balance ($100 pot) with multiplier (× from $100) and win/loss
   record, live session clock, and a scan funnel that counts up —
   scanned → filtered → picked → blocked — from the real scan.
-- **Agent constellation:** a central TailSqueeze orb with **9 named agents**
-  around it, each with a live micro-stat computed from real app state:
+- **9 checks, one pipeline:** a strip of **9 named checks**, each with a
+  live micro-stat computed from real app state:
   Squeeze Scout (Ready count), Volume Spike (24h volume, stablecoins
   excluded), Whale Exit (large sells), Holder Flow, Liquidity Gate, Fresh
   Scout, Smart Money (large buys), Sizer ($1 risked), Executor (paper
@@ -101,8 +102,8 @@ AI Mode is off by default. Turn it on from the Squeezes home page.
   pots stay idle — never fake signals. Full short-interval table:
   `~/workspace/crypto/strategy_lab/results_short_tf.md`.
 - Arena trades only while AI Mode is on and the page is open (prices
-  refresh every 60s). Pots and trades are saved per wallet in the browser,
-  like the main paper pot. A fixed RSI bug found by the AI Mode tests:
+  refresh every 12s). Pots and trades are saved on this device only —
+  one anonymous pot, no wallet, no account. A fixed RSI bug found by the AI Mode tests:
   RSI on a perfectly flat series read 100 (oversold logic fired on a dead
   coin) — it now reads 50 when there is no movement at all.
 
@@ -177,7 +178,7 @@ honestly.
   24h volume and jumps to the grid; Whale Exit / Smart Money jump to the
   whale tape; Holder Flow / Liquidity Gate / Fresh Scout open the Fresh
   tab; Sizer jumps to the risk panel; Executor jumps to the trade feed.
-  The centre orb opens the trade feed. Each target flashes for ~2s so you
+  Each target flashes for ~2s so you
   can see where you landed. (Fixed during testing: the first version used
   smooth scrolling, which moved the page under a fast second tap — the
   scroll is now instant.)
@@ -222,7 +223,6 @@ Large trades come from **CoinGecko + GeckoTerminal + public exchange tape** — 
 | **GeckoTerminal** | Fresh: new Solana pools + pooled liquidity. **Whale tape: recent trades of the first Fresh pool** (`volume_in_usd`, buy/sell, wallet). | `GET /networks/solana/new_pools`, `GET /networks/solana/tokens/{mint}`, `GET /networks/solana/pools/{address}/trades` |
 | **Jupiter** | Read-only swap preview (0.1 SOL → token/USDC). No execution, no signing. | `GET https://api.jup.ag/swap/v1/quote` (primary; v6 kept as fallback), `GET https://tokens.jup.ag/token/{mint}` (decimals) |
 | **Solana RPC** | Fresh: top-10 holder share | `POST https://api.mainnet-beta.solana.com` — `getTokenLargestAccounts` |
-| **Phantom** | Wallet connect (Wallet Adapter first, injected provider fallback, demo mode fallback). Watchlist + paper trades are stored per wallet, in the browser only. | — |
 
 **API keys:** the app works with no key (free tier, ~10–30 calls/min; a
 full 30-coin scan takes ~40s, so a real Dec 2 CoinGecko snapshot ships in
@@ -522,6 +522,11 @@ previous summary is now carried across). Verified locally: node tests
 (`TS_AUDIT_BASE=file://…`), new `tests/v6-smoke.py` 10/10 in real
 Chromium (stubbed transport). Full list in STATUS.md.
 
+## v8.8 — Dec 4: AI Arena war room + Portfolio/wallet REMOVED (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
+
+Riz shared the React/Vite source of the war-room Arena (`war-room-source/`, from TailSqueeze_project.zip) and asked for the UI replicated exactly, wired to our APIs, with the wallet section removed. The Arena tab is now the war room, ported to the vanilla stack (no React/Vite/framer-motion): "AI Arena — war room" header with pulsing LIVE dot + running timer, 6 stage cards in a left rail (Scanner / Filter / Signal / Paper trader / Risk / Proof log) with pulsing status badges, live-flow strip with 5 fresh-pair cards + 6 stage icons and a dot travelling the connector after the active stage, Filter card with the 8 hard rules, Signal card with 6 factor bars + SVG score gauge, Position card with an SVG sparkline, Stats card, and a `tail -f proof.log` card. The hand-off advances every 2 seconds (JS ticker, DOM updated in place so animations never restart); the log never wraps mid-phrase (nowrap + horizontal scroll) and the top line is never half-cut. The first-paint double-heading glitch from the video is gone — one `<h1>`, rendered once.
+Wiring is all real data — NOT the source's simulation (its invented win/loss, best-trade and random symbols were never copied): fresh pairs are the top 5 coins from the current live scan (real volume/market cap); filter counts come from the Fresh flags + scan (the five rules no feed checks — mint/freeze, LP lock, dev wallet, bundled launch, 1h pump — say "not checked" instead of a made-up ×count); the signal score is computed from real analysis fields (momentum, squeeze tightness, breakout strength, volume multiple, volatility, BTC trend — holder/buyer counts are not in the CoinGecko feed, so they are not shown); the position is the open paper trade (or most recent closed one) with real size/stop/price-move P&L; stats show the real backtest (452 trades, 39.2% wins, +39.2R, PF 1.13) plus live run counts and the live paper W/L; the log is real KILL/SCORE/ENTER/WIN/LOSS events from scans and paper trades. The 12s Arena price refresh and green/red flashes still run underneath.
+**Portfolio/wallet removed entirely:** no Portfolio tab (tabs are now Squeezes, Proof, AI Arena, Whale tape — Squeezes first), no Phantom connect, no paste-an-address, no Helius key field, no RPC holdings fetching, no P&L estimation (the v8.7 P&L chart/explainer goes with it). Paper/arena pots are now one anonymous device pot. The Solana RPC call survives only for the Fresh-tab holder checks (relay + direct, no Helius). `tests/live-audit.py` 156/156 (local tree), new `tests/v88-smoke.py` 35/35 (real Chromium, stubbed transport), node tests 6/6, v86-smoke regressions pills 8/9 + autorun 10/11 (only the obsolete v8.6 footer string fails in each; orb mode retired — the orb is gone), v87-smoke whale 7/8 (only the obsolete v8.7 footer string fails; portfolio mode retired — the Portfolio tab is gone).
 ## v8.7 — Dec 4: P&L chart + "why is Realised $0?" fix (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
 Riz's Dec 4 screenshot of live v8.5: 491/500 txs scanned, Realised +$0.00, Unrealised −$0.21, best 73xs…VebG +$0.96, worst PAWS…n6ZQ −$0.19 — "doesn't make sense after 400+ transactions" + "the red and green bar need to improved". Diagnosis (live mainnet-beta data, wallet 6Pqo…eKU1, 491 sigs = the wallet's entire history, 2021-10-26 → 2026-07-10): 354 txs no token change · 46 stable-only · 1 multi-token · 37 buys with a cost · 24 receives with no cost · 7 sells with a buy to measure against · 3 sells with no basis · 2 transfers-out · 17 unreadable. The bug: all 7 sells-with-basis were tokens now held at 0.0, and P&L was summed over holdings only, so their realised profit vanished — the same method over all mints measures ~$1,788 (rough, SOL at a flat $72 across 2021–2026). Fixed: sold-out positions get their own P&L rows and the totals sum over all rows; a plain-words explainer + count chips on the page ("Realised only adds up the sells this window could measure… $0.00 does not mean the wallet made $0"); the chart rebuilt with two labelled bars per token (R = Realised top, U = Unrealised bottom), a $ label on every bar (inside the bar when it fits, otherwise just outside), $0.00 bars as a tick at the zero line, and the legend as HTML text under the canvas. `tests/live-audit.py` 153/153 (local tree), new `tests/v87-smoke.py` portfolio 36/36 + received-only 11/11, v86-smoke regression (only its obsolete "v8.6" footer string fails). Everything else unchanged, including the v8.6 pills / Auto-run / orb fixes.
 
@@ -606,7 +611,7 @@ modal / one shared toggle handler:
 
 ```
 index.html            shell + nav (6 core items + More drawer) + theme boot (obsidian default)
-app.js                CoinGecko client, scans, paper trades, wallet, Jupiter, UI, v8 dashboard + Portfolio tab + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, Strategies Live, win-count recommendation
+app.js                CoinGecko client, scans, paper trades, Jupiter, UI, v8 dashboard + war-room Arena + whale tape + spec A–D signals, risk engine, sounds + toasts, pot pill, checks drawer, bias panel, win-count recommendation
 squeeze.js            pure engine: Bollinger squeeze + freshFlags + largeTrades/funnel/whale stats + spec A–D (Keltner, VWAP, liquidity filter) + risk engine + confirmed-breakout/stop-floor/cooldown/BTC-filter/correlation/friction/arenaRecommend/biasVerdict (Node + browser)
 config.js             endpoints, thresholds, no secrets; agents, whale tape, high-winrate numbers, spec fees/slippage/risk, sound + whale max-visible
 styles.css            Dark obsidian (default) + light terminal toggle; compression meter, payoff bar, checks strip/drawer, bias panel, stagger, pot pill
