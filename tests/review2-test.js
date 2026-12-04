@@ -71,9 +71,9 @@ check('scan records a finished timestamp',
 // --- 5. Compact home + Arena drill-down -----------------------------------
 check('Cooling Off is collapsed behind an expander by default',
   appSrc.includes('cooling-expander') && appSrc.includes('hidden to keep this page short'));
-check('Arena rows have a sparkline and a drill-down',
-  appSrc.includes('function sparklineSvg(closed)') && appSrc.includes('data-arena-drill') &&
-  appSrc.includes('Live curve'));
+check('v8.8 Arena is the war room, not the old orb leaderboard',
+  appSrc.includes('function renderArena()') && appSrc.includes('WAR_STAGES') &&
+  appSrc.includes('AI Arena — war room') && !appSrc.includes('function sparklineSvg(closed)'));
 check('% today falls back to candles when CoinGecko gives no change',
   appSrc.includes('candles[candles.length - 7][4]') && appSrc.includes('Beldex / Super Inu'));
 check('Run-all dialog lists the same Ready set as the filter',
