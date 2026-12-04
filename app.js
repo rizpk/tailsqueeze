@@ -7,7 +7,11 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8.9'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.10'; // shown in the footer (index.html) so the live version is verifiable from the page
+// NOTE (v8.10): the 'v8.9' sizing markers in loadArena/loadPaper/saveArena
+// are DELIBERATELY unchanged — they gate the $10,000 / 10% migration, and
+// renaming them would wipe every existing v8.9 paper save. Only the
+// display version above (and the footer) moves to v8.10.
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -420,6 +424,33 @@ async function cgFetch(path, { retries = 2 } = {}) {
     headers[state.settings.keyKind === 'pro' ? 'x-cg-pro-api-key' : 'x-cg-demo-api-key'] =
       state.settings.apiKey;
   }
+  // v8.10: no saved key — try the phpflux CoinGecko relay first (Pro
+  // data, key server-side, never in this bundle). Only the paths the
+  // relay's allowlist covers (/coins/markets, /coins/{id}/market_chart)
+  // are tried via the relay — anything else (/search/trending,
+  // /coins/{id}/ohlc, /coins/{id}) goes straight to the public API
+  // below instead of spending a request on a 400 the relay is
+  // guaranteed to return. Any relay failure (HTTP error,
+  // {"error": ...} body, network failure, timeout) falls through to
+  // the public API the same way.
+  const relayPath = path.split('?')[0];
+  const relayOk = /^\/coins\/markets$/.test(relayPath)
+    || /^\/coins\/[^/]+\/market_chart$/.test(relayPath);
+  if (!state.settings.apiKey && relayOk && CFG.coingecko.relay) {
+    try {
+      const [relayPath, relayQs] = path.split('?');
+      const relayUrl = new URL(CFG.coingecko.relay);
+      relayUrl.searchParams.set('path', relayPath);
+      if (relayQs) new URLSearchParams(relayQs).forEach((v, k) => relayUrl.searchParams.set(k, v));
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      let relayRes;
+      try { relayRes = await fetch(relayUrl.toString(), { headers, signal: ctrl.signal }); }
+      finally { clearTimeout(timer); }
+      const relayJson = await relayRes.json().catch(() => null);
+      if (relayRes.ok && relayJson && !relayJson.error) return relayJson;
+    } catch (_) { /* relay unreachable/timed out: fall through to public */ }
+  }
   for (let attempt = 0; attempt <= retries; attempt++) {
     const res = await fetch(base + path, { headers });
     if (res.status === 429) {
@@ -660,22 +691,41 @@ async function loadJupiterFor(coinId) {
 /* ------------------------------------------------------------------ */
 /* Solana RPC (Fresh-tab holder checks only — no wallet)             */
 /* ------------------------------------------------------------------ */
+// v8.10: this MUST be declared. It was assigned bare inside
+// solanaRpcCall since v8.2, and the v8.8 Portfolio removal deleted
+// its declaration with the wallet code — under app.js's 'use strict'
+// that made EVERY successful RPC response throw a ReferenceError,
+// so the loop fell through all endpoints and the Fresh holder check
+// could never succeed (flags stayed at snapshot/unknown). Declared
+// here; nothing reads it today (the Portfolio freshness line that
+// used it is gone), but the assignment must not throw.
+let lastRpcEndpointLabel = '';
 function rpcEndpointLabel(url) {
   const host = (() => { try { return new URL(url).hostname; } catch (_) { return url; } })();
+  if (url.includes('helius-proxy')) return 'helius-relay';
   if (host.includes('phpflux')) return 'relay';
   if (host.includes('mainnet-beta')) return 'mainnet-beta';
   if (host.includes('publicnode')) return 'publicnode';
   if (host.includes('ankr')) return 'ankr';
   return host;
 }
-function solanaRpcEndpoints() {
-  // v8.8: no Helius key any more — relay first, then the direct
-  // endpoints (v8.2 order). Used only by the Fresh-tab holder checks.
-  return CFG.solanaRpcEndpoints && CFG.solanaRpcEndpoints.length
+function solanaRpcEndpoints(method) {
+  // v8.10: Helius relay first (key server-side), then the old
+  // solana-rpc.php relay, then the direct endpoints (v8.2 order).
+  // Used only by the Fresh-tab holder checks.
+  // v8.10: getTokenAccountsByOwner BYPASSES the Helius relay — the
+  // relay caps its responses at 10 accounts (EverydayValue v2.1
+  // collapsed a wallet to 3 holdings through it), so that ONE method
+  // goes straight to the old relay + direct endpoints. (No call site
+  // in this app uses it today — the filter guards the method, not a
+  // screen — but the bypass must be here before any future caller.)
+  const list = CFG.solanaRpcEndpoints && CFG.solanaRpcEndpoints.length
     ? [...CFG.solanaRpcEndpoints] : [CFG.solanaRpc];
+  if (method === 'getTokenAccountsByOwner') return list.filter((u) => !u.includes('helius-proxy'));
+  return list;
 }
 async function solanaRpcCall(method, params) {
-  const endpoints = solanaRpcEndpoints();
+  const endpoints = solanaRpcEndpoints(method);
   const timeoutMs = CFG.solanaRpcTimeoutMs || 8000;
   let lastStatus = null;
   let lastKind = 'network error';
@@ -994,6 +1044,12 @@ async function recheckFreshPool(pool) {
 /** First Fresh open: re-check pools one by one, in the background. */
 async function ensureFreshLive() {
   if (state.freshLiveStarted) return;
+  // v8.10: the snapshot loads AFTER the first render, so a direct
+  // #/fresh load used to mark the recheck "started" while the pool
+  // list was still empty — and the second render (after the snapshot)
+  // then skipped it, so the live flags never ran on a deep link.
+  // Only claim the run once there is actually something to check.
+  if (!state.fresh.pools.length) return;
   state.freshLiveStarted = true;
   for (const pool of state.fresh.pools) {
     await recheckFreshPool(pool);
