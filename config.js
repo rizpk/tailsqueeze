@@ -14,6 +14,17 @@ window.TailSqueezeConfig = {
     // Pro / Analyst keys MUST use the Pro host (a Pro key on the public
     // host returns error 10010). Demo/free keys stay on the public host.
     proBase: 'https://pro-api.coingecko.com/api/v3',
+    // v8.10: phpflux CoinGecko relay FIRST when no key is saved
+    // (app.js cgFetch). The relay adds the Pro key server-side — the
+    // key never appears in this repo, the bundle, or any browser.
+    // Its path allowlist covers /coins/markets and
+    // /coins/{id}/market_chart; only those two are tried via the
+    // relay — other paths (/search/trending, /coins/{id}/ohlc,
+    // /coins/{id}) go straight to the public API.
+    // After 31 Dec 2026 the Pro key expires and the relay returns
+    // errors — the app then silently uses the public API until the
+    // renewed key is pasted into coingecko-proxy.php on the server.
+    relay: 'https://phpflux.com/coingecko-proxy.php',
     // Free public endpoints used (no key required):
     //   GET /coins/markets?vs_currency=usd&order=volume_desc&per_page=250
     //   GET /search/trending
@@ -75,18 +86,23 @@ window.TailSqueezeConfig = {
     // Poll, filter by USD volume, label the source. Never fabricate a row.
     tradesPath: (poolAddress) => `/networks/solana/pools/${poolAddress}/trades`,
   },
-  // Solana RPC endpoints (v8.2, Dec 3): the phpflux relay is FIRST —
-  // api.mainnet-beta 403s some browsers/regions behind Cloudflare bot
-  // protection, publicnode blocks getTokenAccountsByOwner and Ankr
-  // needs a key, so all three direct endpoints 403 in Riz's browser.
-  // The relay (solana-rpc.php on phpflux, read-only, no token — see
-  // ~/workspace/solana-relay/README.md) calls the RPC server-side
-  // where it answers 200. If the relay is not live yet (404 / non-JSON)
-  // the app falls through to the direct endpoints silently.
-  // No key on any endpoint below. The relay goes first (app.js solanaRpcEndpoints).
+  // Solana RPC endpoints (v8.10, Dec 5): the Helius relay is FIRST —
+  // the key lives server-side in helius-proxy.php on phpflux (same
+  // pattern as the CoinGecko relay above), then the old read-only
+  // solana-rpc.php relay, then the 3 direct endpoints. api.mainnet-beta
+  // 403s some browsers/regions behind Cloudflare bot protection,
+  // publicnode blocks getTokenAccountsByOwner and Ankr needs a key.
+  // NOTE: getTokenLargestAccounts (the Fresh-tab holder check) is NOT
+  // in the Helius relay's method allowlist, so that call gets a relay
+  // error and falls through to the old relay / direct endpoints by
+  // design — the loop in app.js solanaRpcCall already treats one
+  // endpoint's error as "try the next one". No key on any endpoint.
+  // heliusRelay goes first (app.js solanaRpcEndpoints).
+  heliusRelay: 'https://phpflux.com/helius-proxy.php',
   solanaRelay: 'https://phpflux.com/solana-rpc.php',
   solanaRpc: 'https://api.mainnet-beta.solana.com',
   solanaRpcEndpoints: [
+    'https://phpflux.com/helius-proxy.php',
     'https://phpflux.com/solana-rpc.php',
     'https://api.mainnet-beta.solana.com',
     'https://solana-rpc.publicnode.com',
