@@ -7,7 +7,7 @@
 
 const E = window.TailSqueezeEngine;
 const CFG = window.TailSqueezeConfig;
-const APP_VERSION = 'v8.8'; // shown in the footer (index.html) so the live version is verifiable from the page
+const APP_VERSION = 'v8.9'; // shown in the footer (index.html) so the live version is verifiable from the page
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -33,7 +33,7 @@ function storeSet(key, value) {
 /* state                                                               */
 /* ------------------------------------------------------------------ */
 const state = {
-  settings: Object.assign({ apiKey: '', keyKind: 'demo' }, storeGet('ts_settings', {})),
+  settings: Object.assign({ apiKey: '', keyKind: 'demo', paperPotUsd: 10000, riskPct: 0.10 }, storeGet('ts_settings', {})),
   markets: [],             // /coins/markets rows (top 250 by volume)
   marketsAt: 0,
   trending: [],            // [{id,name,symbol,market_cap_rank}]
@@ -77,10 +77,12 @@ const state = {
     error: '',
   },
   arenaRefresh: { at: 0, ok: true, stale: false }, // v8.4: 12s price poll freshness
-  // v8.8: war-room Arena state — the hand-off stage index, when the
-  // Arena was first opened this session (elapsed timer), and the
-  // index of the filter rule currently being evaluated.
-  war: { stageIdx: 0, startedAt: nowMs(), ruleIdx: 0, logSeed: 0 },
+  // v8.9: war-room Arena state — event-driven, no timer cycle.
+  // activeStage is the stage whose real step is running right now
+  // (null = all idle), activeUntil is when it goes idle again,
+  // lastEvent names the most recent real event for the status line,
+  // burst is when a trade fired the burst animation.
+  war: { activeStage: null, activeUntil: 0, startedAt: nowMs(), ruleIdx: 0, logSeed: 0, lastEvent: null, burst: 0 },
   priceFlash: {}, // v8.4: coinId -> { dir: 'up'|'down', at } from the last price poll — drives the green/red flash
   // Dec 3 bug fixes: BTC 24h move (trend filter), post-stop cooldowns
   // (coinId -> ms timestamp, 3h after a stop-out), and the drawer state
@@ -93,6 +95,30 @@ const state = {
 };
 
 function walletKey() { return 'anon'; } // v8.8: no wallet — one anonymous device pot
+
+/* v8.9: paper sizing — pot + risk% from Settings (localStorage),
+ * defaults $10,000 pot / 10% risk = $1,000 per trade. Clamped to the
+ * Settings limits (pot $100–$1,000,000, risk 1–50%) so a bad stored
+ * value can never size a trade. */
+function paperPotUsd() { const v = Number(state.settings.paperPotUsd); return (v >= 100 && v <= 1000000) ? v : 10000; }
+function riskPct() { const v = Number(state.settings.riskPct); return (v >= 0.01 && v <= 0.50) ? v : 0.10; }
+function riskPerTradeUsd() { return +(paperPotUsd() * riskPct()).toFixed(2); }
+function riskUsdFmt() { return '$' + riskPerTradeUsd().toLocaleString('en-US', { maximumFractionDigits: 0 }); }
+function potUsdFmt() { return '$' + paperPotUsd().toLocaleString('en-US'); }
+/** Push the Settings sizing into the engine + risk engine. The daily-loss
+ *  halt stays at ~3 losing trades whatever the risk% is (3 x risk%). */
+function applyPaperSizing() {
+  E.setRiskPerTradeUsd(riskPerTradeUsd());
+  E.RISK.riskPct = riskPct();
+  E.RISK.maxDailyLossPct = 3 * riskPct();
+}
+/** Open paper trades across the main pot + every Arena pot (Settings
+ *  needs the count before it lets a pot change clear the session). */
+function arenaOpenCount() {
+  if (!state.arena || !state.arena.pots) return 0;
+  return Object.values(state.arena.pots).reduce((n, p) => n + (p.open ? p.open.length : 0), 0);
+}
+function markPaperReset() { state.paperResetNote = true; storeSet('ts_v89_reset_note', true); }
 
 /** BTC 24h change, from the markets list (bitcoin row). Null when the
  *  markets have not loaded yet — unknown never blocks a trade. */
@@ -236,7 +262,7 @@ function riskDayStart(pot) {
 
 function freshArena() {
   const pots = {};
-  for (const e of arenaEntries()) pots[e.key] = { pot: CFG.ai.potStartUsd, open: [], closed: [], strategy: e.strategy.id, interval: e.interval, risk: E.freshRiskState(CFG.ai.potStartUsd) };
+  for (const e of arenaEntries()) pots[e.key] = { pot: paperPotUsd(), open: [], closed: [], strategy: e.strategy.id, interval: e.interval, risk: E.freshRiskState(paperPotUsd()) };
   // Dec 3: lastSignal records the candle time of the last signal each
   // entry acted on (entryKey:coinId -> candle ms). One signal candle
   // opens at most one trade — the old code re-fired the same unchanged
@@ -245,45 +271,59 @@ function freshArena() {
   // NOTE: the pots hold LIVE session trades only. Backtest numbers live
   // in config (CFG.ai.backtest) and are shown in a separate column —
   // they are never counted in any live total, pot, or win rate.
-  return { pots, lastSignal: {} };
+  return { pots, lastSignal: {}, sizing: 'v8.9' };
 }
 function loadArena() {
   const saved = storeGet(arenaKey(), null);
-  state.arena = saved && saved.pots ? saved : freshArena();
-  if (!state.arena.lastSignal) state.arena.lastSignal = {};
-  // Migrate pre-interval pots (keyed by strategy only) into 4H pots,
-  // and add any entry added later.
-  for (const s of E.STRATEGIES) {
-    if (state.arena.pots[s.id] && !state.arena.pots[arenaEntryKey(s.id, '4H')]) {
-      state.arena.pots[arenaEntryKey(s.id, '4H')] = state.arena.pots[s.id];
+  // v8.9: a save without the v8.9 sizing marker is from the $1,000-pot /
+  // $10-risk era — reset it, so old $10-risk trades never mix into
+  // $1,000-risk P&L. (Same rule as loadPaper below.)
+  if (!saved || !saved.pots || saved.sizing !== 'v8.9') {
+    state.arena = freshArena();
+    if (saved && saved.pots) markPaperReset();
+  } else {
+    state.arena = saved;
+    if (!state.arena.lastSignal) state.arena.lastSignal = {};
+    // Migrate pre-interval pots (keyed by strategy only) into 4H pots,
+    // and add any entry added later.
+    for (const s of E.STRATEGIES) {
+      if (state.arena.pots[s.id] && !state.arena.pots[arenaEntryKey(s.id, '4H')]) {
+        state.arena.pots[arenaEntryKey(s.id, '4H')] = state.arena.pots[s.id];
+      }
+      delete state.arena.pots[s.id];
     }
-    delete state.arena.pots[s.id];
   }
   for (const e of arenaEntries()) {
-    if (!state.arena.pots[e.key]) state.arena.pots[e.key] = { pot: CFG.ai.potStartUsd, open: [], closed: [], strategy: e.strategy.id, interval: e.interval, risk: E.freshRiskState(CFG.ai.potStartUsd) };
-    // Old pots were $100 — top them up to the $1,000 arena size once.
-    if (state.arena.pots[e.key].pot === CFG.paper.potStartUsd && !state.arena.pots[e.key].open.length && !state.arena.pots[e.key].closed.length) {
-      state.arena.pots[e.key].pot = CFG.ai.potStartUsd;
-    }
+    if (!state.arena.pots[e.key]) state.arena.pots[e.key] = { pot: paperPotUsd(), open: [], closed: [], strategy: e.strategy.id, interval: e.interval, risk: E.freshRiskState(paperPotUsd()) };
     ensureRiskState(state.arena.pots[e.key], state.arena.pots[e.key].pot);
   }
+  state.arena.sizing = 'v8.9';
 }
-function saveArena() { storeSet(arenaKey(), state.arena); }
+function saveArena() { state.arena.sizing = 'v8.9'; storeSet(arenaKey(), state.arena); }
 loadArena();
 loadMenu();
 
 function loadPaper() {
   const saved = storeGet(paperKey(), null);
-  state.paper = saved || { pot: CFG.paper.potStartUsd, open: [], closed: [] };
+  // v8.9: a save without the v8.9 sizing marker is from the $100-pot /
+  // $1-risk era — reset to the $10,000 pot with no trades, so old $1
+  // P&L never mixes into $1,000 P&L.
+  if (saved && saved.sizing === 'v8.9') state.paper = saved;
+  else {
+    if (saved && ((saved.open || []).length || (saved.closed || []).length || saved.pot !== paperPotUsd())) markPaperReset();
+    state.paper = { pot: paperPotUsd(), open: [], closed: [], sizing: 'v8.9' };
+  }
   ensureRiskState(state.paper, state.paper.pot);
   state.watchlist = new Set(storeGet(watchKey(), []));
   loadArena();
 }
 function savePaper() {
+  state.paper.sizing = 'v8.9';
   storeSet(paperKey(), state.paper);
   storeSet(watchKey(), [...state.watchlist]);
 }
 loadPaper();
+applyPaperSizing(); // v8.9: engine risk = Settings risk (default $1,000)
 
 /* ------------------------------------------------------------------ */
 /* trade notifications — green/red toast + sound, on OPEN, CLOSE,     */
@@ -773,6 +813,7 @@ async function runLiveScan() {
   const prevSummary = state.scan.summary; // v6: runLiveScan replaces the scan object — carry the last summary across so the next finish can say "same as the last scan"
   state.scan = { running: true, done: 0, total: scanTargets().length, error: '', startedAt: nowMs(), finishedAt: null, prevSummary };
   render();
+  warEvent('scanner', 'Live scan started');
   try {
     await fetchMarkets();
     try { await fetchTrending(); } catch (_) { /* trending is a bonus, not fatal */ }
@@ -803,6 +844,18 @@ async function runLiveScan() {
   state.scan.running = false;
   state.scan.finishedAt = nowMs();
   finishScan(state.scan, 'squeezes');
+  // v8.9: the war room lights up on REAL events — Filter lands when the
+  // scan finishes; Signal follows ~1s later if a Ready breakout confirmed.
+  warEvent('filter', 'Scan finished — 9 checks done');
+  const readyNow = aiCandidates().filter((c) => c.analysis.state === 'ready');
+  if (readyNow.length) {
+    const sym = (readyNow[0].meta && readyNow[0].meta.symbol) || readyNow[0].id;
+    setTimeout(() => {
+      if (state.war.lastEvent && state.war.lastEvent.label === 'Scan finished — 9 checks done') {
+        warEvent('signal', 'Ready breakout confirmed — $' + String(sym).toUpperCase());
+      }
+    }, 1200);
+  }
   render();
   maybeAutoRunAi(); // v8.6: AI Mode on + Auto-run on places the best Ready trades after each scan
 }
@@ -979,6 +1032,11 @@ async function refreshPrices() {
     state.priceFlash = flash;
     evaluatePaperTrades();
     evaluateArenaTrades();
+    // v8.9: Risk lights up only while an open trade is actually being
+    // managed on this poll (stop/target checked against the live price).
+    if (state.paper.open.length || Object.values(state.arena.pots).some((p) => p.open && p.open.length)) {
+      warEvent('risk', 'Open paper trade checked — stop/target vs live price');
+    }
     if (state.ai.enabled) arenaSignalCheck();
     // v8: the Arena / pot "Now" numbers are only as fresh as this poll.
     state.arenaRefresh = { at: nowMs(), ok: true, stale: false };
@@ -1016,7 +1074,7 @@ function arenaFreshnessHtml() {
 }
 
 /* ------------------------------------------------------------------ */
-/* paper trades — $100 virtual pot, 1% risk, TP +2R / SL -1R           */
+/* paper trades — $10,000 virtual pot, 10% risk, TP +2R / SL -1R      */
 /* ------------------------------------------------------------------ */
 function trackRecord() {
   const closed = state.paper.closed;
@@ -1064,6 +1122,7 @@ function openPaperTrade(coinId, direction, quiet) {
   // through from an older save.
   const side = direction === 'down' ? a.plan.short : a.plan.long;
   const stopDist = Math.abs(side.entry - side.stop);
+  const sizeCoins = riskPerTradeUsd() / stopDist; // v8.9: sized from the CURRENT Settings risk, not the scan-time plan
   if (!E.planIsValid(side, direction) || stopDist < E.MIN_STOP_PCT * side.entry) {
     return { ok: false, error: 'Stop too tight for this coin — the plan was rejected rather than opened.' };
   }
@@ -1077,11 +1136,12 @@ function openPaperTrade(coinId, direction, quiet) {
     direction, entry: side.entry, stop: side.stop, target: side.target,
     fillEntry: fill.fillEntry, fillStop: fill.fillStop, fillTarget: fill.fillTarget,
     feePct: E.FILL_FEE_PCT,
-    sizeCoins: side.sizeCoins, riskUsd: E.RISK_PER_TRADE_USD,
+    sizeCoins, riskUsd: riskPerTradeUsd(),
     openedAt: nowMs(), status: 'open', openPrice: a.price,
   };
   state.paper.open.push(trade);
   savePaper();
+  warEvent('trader', 'Paper trade opened — ' + c.meta.name + ' ' + (direction === 'up' ? 'up' : 'down'));
   if (!quiet) notifyTrade('open', { name: c.meta.name, direction, pnlUsd: null, reason: `Entry ${E.fmtPrice(side.entry)} · risk $${trade.riskUsd.toFixed(2)} · stop ${E.fmtPrice(side.stop)} · target ${E.fmtPrice(side.target)}` });
   return { ok: true, trade };
 }
@@ -1093,7 +1153,8 @@ function closePaperTrade(trade, exitPrice, reason) {
   trade.closeReason = reason;
   // Realised P&L from the FILL prices, not the trigger prices: the
   // exit fill is worse than the live price by the same 0.07%, so a
-  // target pays about +1.94R and a stop about −1.06R on a $1-risk trade.
+  // target pays about +1.94R and a stop about −1.06R on a $1,000-risk trade
+  // (10% of the $10,000 pot).
   const f = trade.feePct != null ? trade.feePct : E.FILL_FEE_PCT;
   const fillEntry = trade.fillEntry != null ? trade.fillEntry : trade.entry;
   const exitFill = trade.direction === 'up' ? exitPrice * (1 - f) : exitPrice * (1 + f);
@@ -1116,6 +1177,7 @@ function closePaperTrade(trade, exitPrice, reason) {
   notifyTrade(reason === 'target' ? 'target' : reason === 'stop' ? 'stop' : 'close',
     { name: trade.name, direction: trade.direction, pnlUsd: trade.pnlUsd,
       reason: reason === 'target' ? `Target hit at ${E.fmtPrice(exitPrice)}` : reason === 'stop' ? `Stop hit at ${E.fmtPrice(exitPrice)}` : `Closed by hand at ${E.fmtPrice(exitPrice)}` });
+  warEvent('log', 'Trade closed — ' + trade.name + ' (' + reason + ')');
 }
 
 /** Check open paper trades against live CoinGecko prices. A close only
@@ -1143,8 +1205,8 @@ function evaluatePaperTrades() {
 }
 
 function resetPaperPot() {
-  state.paper = { pot: CFG.paper.potStartUsd, open: [], closed: [] };
-  ensureRiskState(state.paper, CFG.paper.potStartUsd);
+  state.paper = { pot: paperPotUsd(), open: [], closed: [], sizing: 'v8.9' };
+  ensureRiskState(state.paper, paperPotUsd());
   savePaper();
   render();
 }
@@ -1157,7 +1219,7 @@ function resetPaperPot() {
 /** v8.6: Auto-run — when AI Mode AND Auto-run are both on, place the
  *  best Ready trades automatically at the end of each scan, with NO
  *  blocking dialog (the manual "Run all best trades" button still shows
- *  its confirm dialog). Same guarded picks, same $1 risk, same
+ *  its confirm dialog). Same guarded picks, same risk per trade,
  *  correlation guard as the manual flow. Runs at most once per scan
  *  (guarded by lastAutoScanAt) and never claims a trade was placed
  *  when it was not — the status line reports the real outcome. */
@@ -1246,13 +1308,16 @@ function showAiConfirm() {
     alert('The top picks all move together, so AI Mode has nothing separate to place. Try again after the next scan.');
     return;
   }
-  const summary = E.aiRunSummary(picks, CFG.paper.potStartUsd, E.RISK_PER_TRADE_USD);
+  const summary = E.aiRunSummary(picks, paperPotUsd(), riskPerTradeUsd());
   // Friction-included worst/best case, from the actual fill prices.
   let maxLossF = 0, maxWinF = 0;
   for (const p of picks) {
     const fill = E.fillPrices(p.plan.entry, p.plan.stop, p.plan.target, p.direction);
-    maxLossF += Math.abs(E.realisedPnl(p.direction, fill.fillEntry, fill.fillStop, p.plan.sizeCoins, E.RISK_PER_TRADE_USD).pnlUsd);
-    maxWinF += E.realisedPnl(p.direction, fill.fillEntry, fill.fillTarget, p.plan.sizeCoins, E.RISK_PER_TRADE_USD).pnlUsd;
+    // v8.9: size from the CURRENT Settings risk — the scan-time plan was
+    // sized when the scan ran, and the risk% may have changed since.
+    const sizeCoins = riskPerTradeUsd() / Math.abs(p.plan.entry - p.plan.stop);
+    maxLossF += Math.abs(E.realisedPnl(p.direction, fill.fillEntry, fill.fillStop, sizeCoins, riskPerTradeUsd()).pnlUsd);
+    maxWinF += E.realisedPnl(p.direction, fill.fillEntry, fill.fillTarget, sizeCoins, riskPerTradeUsd()).pnlUsd;
   }
   // v5: the dialog lists the SAME Ready set as the Ready filter — every
   // Ready coin, picked or left out with its reason — so the dialog can
@@ -1270,7 +1335,7 @@ function showAiConfirm() {
     const name = c ? c.meta.name : p.id;
     const word = p.direction === 'down' ? 'down (Short)' : 'up (Long)';
     return `<li><strong>${esc(name)}</strong> — bet ${word}, entry ${E.fmtPrice(p.plan.entry)}, ` +
-      `get out at ${E.fmtPrice(p.plan.stop)} (lose about $1), take profit at ${E.fmtPrice(p.plan.target)} (make about $2)</li>`;
+      `get out at ${E.fmtPrice(p.plan.stop)} (lose about ${riskUsdFmt()}), take profit at ${E.fmtPrice(p.plan.target)} (make about $${(2 * riskPerTradeUsd()).toLocaleString('en-US')})</li>`;
   }).join('');
   const corrNote = guard.skipped.length
     ? `<p class="warn">Correlation guard: ${guard.skipped.map((s) => {
@@ -1288,13 +1353,13 @@ function showAiConfirm() {
   $('#modal-title').textContent = 'AI Mode — place all best trades?';
   $('#modal-body').innerHTML = `
     <p>AI Mode picked the <strong>${picks.length} tightest confirmed breakouts</strong> and will paper-trade all of them at once.
-    Each risks $1 of your $100 play pot. Play money only, no real trades.</p>
+    Each risks ${riskUsdFmt()} of your ${potUsdFmt()} play pot. Play money only, no real trades.</p>
     <ul class="ai-list">${rows}</ul>
     <h3>Ready coins this scan (${readyAll.length})</h3>
     <ul class="ai-list">${readyRows}</ul>
     <div class="ai-summary-box">
       <p><strong>Before you confirm:</strong></p>
-      <p>Capital at risk: <strong>$${summary.totalRisk.toFixed(2)} of $${summary.potUsd.toFixed(2)}</strong> (${picks.length} trades × $1).</p>
+      <p>Capital at risk: <strong>$${summary.totalRisk.toFixed(2)} of $${summary.potUsd.toFixed(2)}</strong> (${picks.length} trades × ${riskUsdFmt()}).</p>
       <p>If every stop is hit: about <strong class="lose">−$${maxLossF.toFixed(2)}</strong> (includes ~$${(maxLossF - summary.maxLoss).toFixed(2)} of spread + slippage).</p>
       <p>If every target is hit: about <strong class="win">+$${maxWinF.toFixed(2)}</strong> (after spread + slippage).</p>
       <p>At the lab win rate (39.2% in the Jun–Dec window), expect about ${summary.expectedWins.toFixed(1)} of ${picks.length} to win — about <strong>${summary.expectedPnl >= 0 ? '+' : ''}$${summary.expectedPnl.toFixed(2)}</strong> on average. That is an expectation, not a promise.</p>
@@ -1341,7 +1406,7 @@ function placeAiTrades(picks) {
   savePaper();
   if (placed.length) {
     notifyTrade('open', { name: `AI Mode — ${placed.length} paper trade${placed.length > 1 ? 's' : ''}`, direction: null, pnlUsd: null,
-      reason: placed.map((t) => t.name).join(', ') + ' · $1 risked each' });
+      reason: placed.map((t) => t.name).join(', ') + ' · ' + riskUsdFmt() + ' risked each' });
   }
   return { placed, skipped };
 }
@@ -1368,9 +1433,9 @@ async function intervalCandles(coinId, interval) {
 }
 
 /** Open one arena trade for an entry (never more than maxOpen per pot).
- *  Arena risk is $10 per trade (1% of the $1,000 pot): the engine's plan
- *  is sized for $1, so scale it x10. Win is about +$19.40, loss about
- *  −$10.60 after the 0.07% fill friction. Dec 3 guards: post-stop
+ *  Arena risk is $1,000 per trade (10% of the $10,000 pot): the engine's
+ *  plan is sized for the current Settings risk, so scale it to match.
+ *  Win is about +$1,940, loss about −$1,060 after the 0.07% fill friction. Dec 3 guards: post-stop
  *  cooldown per pot, BTC trend filter for longs, and the stop floor
  *  (the engine guarantees it; a plan that violates it is refused). */
 function arenaOpenTrade(entryKey, coinId, signal) {
@@ -1388,7 +1453,7 @@ function arenaOpenTrade(entryKey, coinId, signal) {
   if (!E.riskGate(pot.risk, nowMs()).allowed) return null;
   const c = state.coins.get(coinId);
   if (!c) return null;
-  const scale = CFG.ai.riskPerTradeUsd / E.RISK_PER_TRADE_USD;
+  const scale = riskPerTradeUsd() / E.RISK_PER_TRADE_USD;
   const fill = E.fillPrices(signal.plan.entry, signal.plan.stop, signal.plan.target, signal.direction);
   const trade = {
     id: 'ar-' + entryKey + '-' + nowMs().toString(36) + '-' + Math.floor(Math.random() * 1e4),
@@ -1397,11 +1462,12 @@ function arenaOpenTrade(entryKey, coinId, signal) {
     target: signal.plan.target, fillEntry: fill.fillEntry, fillStop: fill.fillStop,
     fillTarget: fill.fillTarget, feePct: E.FILL_FEE_PCT,
     sizeCoins: signal.plan.sizeCoins * scale,
-    riskUsd: CFG.ai.riskPerTradeUsd, openedAt: nowMs(), status: 'open',
+    riskUsd: riskPerTradeUsd(), openedAt: nowMs(), status: 'open',
     strategy: entryKey, reason: signal.reason || '',
   };
   pot.open.push(trade);
   saveArena();
+  warEvent('trader', 'Arena trade opened — ' + c.meta.name);
   notifyTrade('open', { name: `${c.meta.name} · ${signal.strategyId || entryKey}`, direction: signal.direction, pnlUsd: null,
     reason: `Arena · entry ${E.fmtPrice(signal.plan.entry)} · risk $${trade.riskUsd.toFixed(2)}` });
   return trade;
@@ -1433,6 +1499,7 @@ function arenaCloseTrade(entryKey, trade, exitPrice, reason) {
   notifyTrade(reason === 'target' ? 'target' : reason === 'stop' ? 'stop' : 'close',
     { name: `${trade.name} · ${entryKey}`, direction: trade.direction, pnlUsd: trade.pnlUsd,
       reason: reason === 'target' ? `Target hit at ${E.fmtPrice(exitPrice)}` : reason === 'stop' ? `Stop hit at ${E.fmtPrice(exitPrice)}` : `Closed at ${E.fmtPrice(exitPrice)}` });
+  warEvent('log', 'Arena trade closed — ' + trade.name + ' (' + reason + ')');
 }
 
 /** Close arena trades whose stop/target was hit at the live price.
@@ -1641,7 +1708,7 @@ function agentStats() {
     'liquidity-gate': `${c.liquid} of ${c.pools} pools pass $100K pooled`,
     'fresh-scout': `${c.pools} new pools seen`,
     'smart-money': `${c.whale.buys} $100K+ buys · ${E.fmtCompact(c.whale.buyUsd)}`,
-    'sizer': '$1 risked per trade · 1% of pot',
+    'sizer': `${riskUsdFmt()} risked per trade · ${(riskPct() * 100).toFixed(0)}% of pot`,
     'executor': `${c.placed} paper trades placed`,
     _arena: { on: arenaEntries().filter((e) => state.menu[e.key]).length, totalR: c.arenaR },
     _counters: c,
@@ -1702,7 +1769,7 @@ function agentAction(agentId) {
   }
 }
 
-/** Risk-engine panel (spec §3) for the main $100 pot: what the
+/** Risk-engine panel (spec §3) for the main pot: what the
  *  circuit breakers are doing right now. */
 function riskPanelHtml() {
   ensureRiskState(state.paper, state.paper.pot);
@@ -1716,8 +1783,8 @@ function riskPanelHtml() {
     : 'All clear — new paper trades allowed.';
   return `
     <h2>Risk engine <span class="muted">· spec §3, always on</span></h2>
-    <p class="muted">Every trade risks 1% of the pot ($${(state.paper.pot * E.RISK.riskPct).toFixed(2)} on $${state.paper.pot.toFixed(2)}).
-    Daily loss today: <strong class="${r.dayLossUsd > 0 ? 'lose' : ''}">$${r.dayLossUsd.toFixed(2)}</strong> of a $${limitUsd} limit (3% of the day's starting $${r.dayStartEquity.toFixed(2)}).
+    <p class="muted">Every trade risks ${(riskPct() * 100).toFixed(0)}% of the pot (${riskUsdFmt()} on ${potUsdFmt()}).
+    Daily loss today: <strong class="${r.dayLossUsd > 0 ? 'lose' : ''}">$${r.dayLossUsd.toFixed(2)}</strong> of a $${limitUsd} limit (${(E.RISK.maxDailyLossPct * 100).toFixed(0)}% of the day's starting $${r.dayStartEquity.toFixed(2)}).
     Consecutive losses: <strong>${r.consecutiveLosses}</strong> of ${E.RISK.cooldownLosses} before a ${E.RISK.cooldownMinutes}-minute pause.</p>
     <p><strong>${esc(status)}</strong></p>
     <p class="muted">Leverage cap (shown, never used — this app trades at 1x): BTC/ETH up to ${E.RISK.leverageCap.btcEth}x, everything else up to ${E.RISK.leverageCap.alts}x. Position size = pot × risk% ÷ |entry − stop|.</p>`;
@@ -1795,7 +1862,7 @@ function checksDrawerHtml(agentId) {
     body = `<p><strong>${c.pools} new pools</strong> seen in the snapshot. Fresh coins are never paper-traded automatically — watch the flags, then decide.</p>
       <p class="muted">Feed: GeckoTerminal new pools + CoinGecko trending.</p>`;
   } else if (agentId === 'sizer') {
-    body = `<p>Every trade risks <strong>1% of the pot</strong> — $1 on the $100 pot, $10 on a $1,000 Arena pot. Stop 1.5× ATR (never tighter than 1.0% of price), target twice the stop.</p>
+    body = `<p>Every trade risks <strong>${(riskPct() * 100).toFixed(0)}% of the pot</strong> — ${riskUsdFmt()} on the ${potUsdFmt()} pot. Stop 1.5× ATR (never tighter than 1.0% of price), target twice the stop.</p>
       <p class="muted">Circuit breakers: halt new trades 24h past a 3% daily loss; pause 60 min after 4 straight losses; 3-hour cooldown per coin after a stop-out.</p>`;
   } else if (agentId === 'executor') {
     body = `<p><strong>${c.placed} paper trades placed</strong> in total (${c.open} open on the main pot, ${c.arenaOpen} open in the Arena, ${c.trades + c.arenaClosed} closed). Main pot: ${c.wins}W / ${c.losses}L, ${c.totalR >= 0 ? '+' : ''}${c.totalR.toFixed(1)}R.</p>
@@ -1941,8 +2008,9 @@ function dashboardHtml() {
   <section class="dash-hero" aria-label="Paper balance">
     <div>
       <div class="balance-label">Paper balance · play money only</div>
-      <div class="dash-balance">$${c.pot.toFixed(2)} <small>${mult.toFixed(2)}× from $100</small></div>
+      <div class="dash-balance">$${c.pot.toFixed(2)} <small>${mult.toFixed(2)}× from ${potUsdFmt()}</small></div>
       <div class="dash-sub">${c.trades} paper trades · <span class="win">${c.wins}W</span> / <span class="lose">${c.losses}L</span>${r.winRate == null ? '' : ` · ${r.winRate.toFixed(0)}% win rate`} · ${c.totalR >= 0 ? '+' : ''}${c.totalR.toFixed(1)}R total · ${c.placed} placed in all</div>
+      ${storeGet('ts_v89_reset_note', false) ? `<p class="reset-note">Paper pots reset for the $10,000 / 10% sizing in v8.9 — old $1 trades cleared. <button class="btn btn-ghost" id="reset-note-dismiss">Dismiss</button></p>` : ''}
       ${cgStatusHtml()}
       <div class="funnel" aria-label="Scan funnel">
         <span class="funnel-step">Scanned <strong>${funnel.scanned}</strong></span><span class="funnel-arrow">→</span>
@@ -2031,8 +2099,9 @@ function paperFeedRows() {
 
 /** Payoff-bar preview (Dec 3): hover or drag across Stop → Entry →
  *  Target to preview the payoff before tapping Paper Trade This.
- *  Anchors are the friction-included fills: stop ≈ −$1.06, entry
- *  ≈ −$0.07 (the fill cost), target ≈ +$1.94 on a $1-risk trade. */
+ *  Anchors are the friction-included fills: stop ≈ −1.06R, entry
+ *  ≈ −0.07R (the fill cost), target ≈ +1.94R — dollars are R × the
+ *  current risk per trade (default $1,000). */
 function payoffPreview(bar, clientX) {
   const track = bar.querySelector('.payoff-track');
   if (!track) return;
@@ -2052,8 +2121,9 @@ function payoffPreview(bar, clientX) {
   if (marker) marker.style.left = (frac * 100).toFixed(1) + '%';
   if (fill) { fill.style.left = Math.min(50, frac * 100) + '%'; fill.style.width = Math.abs(frac * 100 - 50) + '%'; fill.classList.toggle('neg', frac < 0.5); }
   if (preview) {
-    preview.textContent = `If the price reaches ${E.fmtPrice(price)}: about ${r >= 0 ? '+' : '−'}$${Math.abs(r).toFixed(2)} (${r >= 0 ? '+' : ''}${r.toFixed(2)}R). ` +
-      (frac < 0.5 ? 'That is the stop side — you would lose.' : frac === 0.5 ? 'That is the entry — the fill alone costs about $0.07.' : 'That is the target side — you would win.');
+    const usd = r * riskPerTradeUsd();
+    preview.textContent = `If the price reaches ${E.fmtPrice(price)}: about ${usd >= 0 ? '+' : '−'}$${Math.abs(usd).toLocaleString('en-US', { maximumFractionDigits: 0 })} (${r >= 0 ? '+' : ''}${r.toFixed(2)}R). ` +
+      (frac < 0.5 ? 'That is the stop side — you would lose.' : frac === 0.5 ? `That is the entry — the fill alone costs about $${(0.07 * riskPerTradeUsd()).toFixed(0)}.` : 'That is the target side — you would win.');
   }
 }
 document.addEventListener('pointermove', (e) => {
@@ -2277,8 +2347,8 @@ function cardHtml(c, idx, tab) {
     ? `<div class="payoff" data-entry="${plan.entry}" data-stop="${plan.stop}" data-target="${plan.target}" data-dir="${a.direction || 'up'}" title="Hover or drag to preview the payoff">
         <div class="payoff-track"><span class="payoff-fill"></span><span class="payoff-marker"></span></div>
         <div class="payoff-labels"><span>Stop ${E.fmtPrice(plan.stop)}</span><span>Entry ${E.fmtPrice(plan.entry)}</span><span>Target ${E.fmtPrice(plan.target)}</span></div>
-        <p class="payoff-preview">Hover the bar to preview the payoff — stop is about −$1.06, target about +$1.94 after spread + slippage.</p>
-        <p class="muted">Fixed 1:2 template — every $100-pot trade risks about $1.06 and wins about $1.94 after friction; only the prices change per coin.</p>
+        <p class="payoff-preview">Hover the bar to preview the payoff — stop is about −$${(1.06 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })}, target about +$${(1.94 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })} after spread + slippage.</p>
+        <p class="muted">Fixed 1:2 template — every trade risks about $${(1.06 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })} and wins about $${(1.94 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })} after friction; only the prices change per coin.</p>
       </div>` : '';
   const reasonPill = a.blockedReason === 'btc-trend'
     ? `<span class="badge badge-warn" title="${esc(a.btcTrendNote || '')}">Longs paused — BTC down</span>`
@@ -2318,7 +2388,7 @@ function cardHtml(c, idx, tab) {
       <div><span class="money-label">If wrong, you lose about</span><strong class="lose">${E.fmtUsd(plan.loseUsd)}</strong></div>
       <div><span class="money-label">If right, you make about</span><strong class="win">${E.fmtUsd(plan.winUsd)}</strong></div>
     </div>
-    <p class="pot-note">On a $100 play pot, risking $1 per trade. No real money.</p>
+    <p class="pot-note">On a ${potUsdFmt()} play pot, risking ${riskUsdFmt()} per trade. No real money.</p>
     <details class="details">
       <summary>Indicator details (ATR, bandwidth, volume)</summary>
       <dl>
@@ -2350,7 +2420,7 @@ function blockedReasonText(reason) {
   return {
     'erratic': 'Erratic candle — one candle moved more than twice the usual move (a wick or bad print)',
     'too-thin': 'Low liquidity — under $10M traded in 24h, too thin for a tight stop',
-    'too-stable': 'Too stable — barely moves, so a $1 risk would imply an absurd position size',
+    'too-stable': 'Too stable — barely moves, so the risk would imply an absurd position size',
     'not-enough-history': 'Not enough price history to judge the coil yet',
     'no-atr': 'Could not measure its usual move',
   }[reason] || reason;
@@ -2441,7 +2511,7 @@ function aiBoxHtml() {
     : state.scan.finishedAt
       ? `Last scan finished ${new Date(state.scan.finishedAt).toLocaleTimeString('en-GB')} · next scan: tap "Scan live now"`
       : 'No scan run yet · tap "Scan live now"';
-  const statusTxt = `AI Mode ${on ? 'on' : 'off'} · Auto-run ${auto ? 'on — places the best Ready trades automatically after each scan (paper, $1 risk each)' : "off — tap 'Run all best trades' to place"} · ${readyCount ? readyCount + ' Ready now' : 'No Ready coins right now'} · ${lastRunTxt} · ${scanTxt}`;
+  const statusTxt = `AI Mode ${on ? 'on' : 'off'} · Auto-run ${auto ? 'on — places the best Ready trades automatically after each scan (paper, ' + riskUsdFmt() + ' risk each)' : "off — tap 'Run all best trades' to place"} · ${readyCount ? readyCount + ' Ready now' : 'No Ready coins right now'} · ${lastRunTxt} · ${scanTxt}`;
   const lastHtml = last ? `<p class="ai-summary muted">Last run: ${new Date(last.at).toLocaleTimeString()}${last.auto ? ' (auto-run)' : ''} — placed ${last.placed.length} trade(s)${last.placed.length ? ' (' + last.placed.map((n) => esc(n)).join(', ') + ')' : ''}${last.skipped.length ? '; skipped ' + last.skipped.length + ' (' + last.skipped.map((s) => esc(s.name) + ': ' + esc(s.reason)).join('; ') + ')' : '; nothing skipped'}.</p>` : '';
   return `
   <section class="ai-box ${on ? '' : 'off'}" aria-label="AI Mode">
@@ -2449,14 +2519,14 @@ function aiBoxHtml() {
     <p class="muted">Let the app pick the best trades for you. It takes the ${CFG.ai.topPicks} tightest
     <strong>confirmed breakouts</strong> — a coin only counts as Ready when a closed candle breaks out
     of its coil (Coiling alone is a watch, not a trade) — and paper-trades all of them at once,
-    $1 risked on each, stops and targets already set. Before it places anything it shows you the
+    ${riskUsdFmt()} risked on each, stops and targets already set. Before it places anything it shows you the
     total at risk, the worst case, and the best case, and it leaves out picks that move with
     another pick, so you never place the same bet twice. It also runs every strategy and interval
-    you switched on side by side in the Arena, each with its own $1,000 play pot ($10 risked per
+    you switched on side by side in the Arena, each with its own ${potUsdFmt()} play pot (${riskUsdFmt()} risked per
     trade). Play money only. Nothing here ever touches a real account.</p>
     <div class="ai-row">
       <button class="btn ${on ? 'btn-ghost' : 'btn-primary'} ai-toggle" id="ai-toggle-btn">${on ? 'Turn AI Mode off' : 'Turn AI Mode on'}</button>
-      <button class="btn ${auto ? 'btn-primary' : 'btn-ghost'}" id="ai-autorun-btn" title="When on, AI Mode places the best Ready trades automatically after each scan — paper money only, $1 risk each. When off, nothing is placed until you tap 'Run all best trades'.">Auto-run ${auto ? 'on' : 'off'}</button>
+      <button class="btn ${auto ? 'btn-primary' : 'btn-ghost'}" id="ai-autorun-btn" title="When on, AI Mode places the best Ready trades automatically after each scan — paper money only, ${riskUsdFmt()} risk each. When off, nothing is placed until you tap 'Run all best trades'.">Auto-run ${auto ? 'on' : 'off'}</button>
       <button class="btn btn-primary" id="ai-run-btn" ${readyCount ? '' : 'disabled'}>Run all best trades (${readyCount} Ready now)</button>
       <a class="btn btn-ghost" href="#/arena">See the Arena war room</a>
       <a class="btn btn-ghost" href="#/strategies">Pick strategies &amp; intervals</a>
@@ -2596,6 +2666,36 @@ function warRunStats() {
   };
 }
 
+/** v8.9: the war room is EVENT-driven — a stage lights up ONLY when its
+ *  real step actually runs, then falls back to IDLE after a few
+ *  seconds. The travelling dot moves only on a real hand-off,
+ *  never on a timer. warEvent() is called from the real code paths:
+ *  runLiveScan (scanner/filter/signal), openPaperTrade/arenaOpenTrade
+ *  (trader + burst), refreshPrices while a trade is open (risk),
+ *  closePaperTrade/arenaCloseTrade (log). */
+function warEvent(stageId, label) {
+  state.war.activeStage = stageId;
+  // Scanner stays lit for the whole scan (production scans run ~40s+);
+  // the Filter event replaces it the moment the scan finishes. Other
+  // stages hold 4s — Risk re-fires on every 12s poll while a trade is
+  // open, so it stays lit across polls.
+  state.war.activeUntil = nowMs() + (stageId === 'scanner' ? 120000 : 4000);
+  state.war.lastEvent = { label, at: nowMs() };
+  if (stageId === 'trader') state.war.burst = nowMs();
+  render();
+}
+function warActiveStage() {
+  return (state.war.activeStage && nowMs() < state.war.activeUntil) ? state.war.activeStage : null;
+}
+/** The war-room status line: IDLE between events, last real event named. */
+function warStatusHtml() {
+  const active = warActiveStage();
+  const last = state.war.lastEvent;
+  const lastTxt = last ? `Last event: ${esc(last.label)} — ${fmtTime(last.at)}` : 'No events yet this session';
+  const activeName = active ? (WAR_STAGES.find((s) => s.id === active) || {}).name : '';
+  return `<p class="muted wr-status">${active ? `Stage live now: <strong>${esc(activeName)}</strong> · ` : 'Waiting for the next scan — stages light up when their real step runs. '}${lastTxt}</p>`;
+}
+
 /** The proof log: REAL events only — blocked coins (KILL), AI skips
  *  (SCORE), paper opens (ENTER) and closes (WIN/LOSS), newest first. */
 function warLogLines() {
@@ -2615,7 +2715,7 @@ function warLogLines() {
   for (const t of state.paper.closed.slice(0, 20)) {
     const win = (t.r || 0) > 0;
     lines.push({ at: t.closedAt, kind: win ? 'WIN' : 'LOSS',
-      text: `$${(t.name || '?').toUpperCase()} ${(t.r || 0) >= 0 ? '+' : ''}${(t.r || 0).toFixed(2)}R · $1 risk` });
+      text: `$${(t.name || '?').toUpperCase()} ${(t.r || 0) >= 0 ? '+' : ''}${(t.r || 0).toFixed(2)}R · ${riskUsdFmt()} risk` });
   }
   lines.sort((a, b) => (b.at || 0) - (a.at || 0));
   // v8.8: a busy scan can flood the newest-first cut with KILLs and crowd
@@ -2646,20 +2746,22 @@ function warStageIcon(id) {
 }
 
 function warRailHtml(pairs, sig, pos, run, logLines) {
-  const stage = WAR_STAGES[state.war.stageIdx % WAR_STAGES.length];
+  const stageId = warActiveStage(); // v8.9: event-driven, null = all idle
+  const burst = state.war.burst && (nowMs() - state.war.burst) < 2500;
   const firstSym = pairs[0] ? pairs[0].symbol : '';
   const lines = {
     scanner: `seen ${run.scanned.toLocaleString('en-US')} · new $${firstSym}`,
     filter: `killed ${run.killed.toLocaleString('en-US')} · said no to ~${run.killedPct}%`,
     signal: sig.coin ? `last $${(sig.coin.meta.symbol || '').toUpperCase()} ${sig.score != null ? sig.score : '—'} → trader` : 'no Ready coin yet',
-    trader: pos ? `$${pos.symbol} · $1 risk` : 'no paper trade yet',
+    trader: pos ? `$${pos.symbol} · ${riskUsdFmt()} risk` : 'no paper trade yet',
     risk: pos ? `trailing $${pos.symbol} · ${Math.abs(pos.pnlPct).toFixed(0)}% from entry` : 'no position to trail',
     log: `line #${logLines.length + 1300} · ${run.wins}W / ${run.losses}L so far`,
   };
   const status = { scanner: 'SCAN', filter: 'CHECK', signal: 'CHECK', trader: 'LIVE', risk: 'TRAIL', log: 'WRITE' };
   return WAR_STAGES.map((st) => {
-    const active = stage.id === st.id;
-    return `<div class="wr-rail-card ${active ? 'wr-active' : ''}" data-wr-stage="${st.id}" style="${active ? `border-color:${st.accent}` : ''}">
+    const active = stageId === st.id;
+    const isBurst = active && st.id === 'trader' && burst;
+    return `<div class="wr-rail-card ${active ? 'wr-active' : ''} ${isBurst ? 'wr-burst' : ''}" data-wr-stage="${st.id}" style="${active ? `border-color:${st.accent}` : ''}">
       <div class="wr-rail-top"><div><div class="wr-rail-name" style="${active ? `color:${st.accent}` : ''}">${st.name}</div>
       <div class="wr-rail-job">${st.job}</div></div>
       <span class="wr-badge ${active ? 'wr-pulse' : ''}" style="color:${active ? st.accent : 'var(--muted)'};border-color:${active ? st.accent + '55' : 'var(--line)'}">${active ? status[st.id] : 'IDLE'}</span></div>
@@ -2669,13 +2771,13 @@ function warRailHtml(pairs, sig, pos, run, logLines) {
 }
 
 function warFlowHtml(pairs) {
-  const stage = WAR_STAGES[state.war.stageIdx % WAR_STAGES.length];
+  const stageId = warActiveStage(); // v8.9: event-driven, null = all idle
   const cards = pairs.length ? pairs.map((p, i) => `<div class="wr-pair ${i === 0 ? 'wr-pair-first' : ''}">
       <div class="wr-pair-sym">$${esc(p.symbol)}</div>
       <div class="wr-pair-sub">vol ${E.fmtCompact(p.vol)} · mcap ${E.fmtCompact(p.mcap)}</div>
     </div>`).join('') : '<p class="muted">Waiting for the scan — fresh pairs land here.</p>';
   const nodes = WAR_STAGES.map((st, i) => {
-    const active = stage.id === st.id;
+    const active = stageId === st.id;
     const conn = i < WAR_STAGES.length - 1
       ? `<div class="wr-conn">${active ? '<span class="wr-dot"></span>' : ''}</div>` : '';
     return `<div class="wr-node ${active ? 'wr-active' : ''}" data-wr-stage="${st.id}">
@@ -2691,9 +2793,9 @@ function warFlowHtml(pairs) {
 }
 
 function warFilterHtml(rules, sig) {
-  const stage = WAR_STAGES[state.war.stageIdx % WAR_STAGES.length];
+  const filterLive = warActiveStage() === 'filter'; // v8.9: rules that counted light up while the filter runs
   const rows = rules.map((r, i) => {
-    const active = stage.id === 'filter' && state.war.ruleIdx === i;
+    const active = filterLive && r.hasData;
     const count = r.kind === 'unchecked' ? '<span class="wr-unchecked">not checked</span>'
       : r.hasData ? `×${r.count}` : '—';
     return `<div class="wr-rule ${active ? 'wr-rule-active' : ''}" data-wr-rule="${i}">
@@ -2742,7 +2844,7 @@ function warPositionHtml(pos) {
     <div class="wr-pos-side"><div class="wr-pos-sym">$${esc(pos.symbol)}</div>
       <span class="wr-badge" style="color:#e8a13c;border-color:#e8a13c55">${pos.trailing ? 'TRAILING' : 'HOLDING'}</span>
       <div class="wr-pos-pnl" style="color:${win ? '#3fb66f' : '#e85d5d'}">${win ? '+' : ''}${pos.pnlPct.toFixed(1)}%</div>
-      <div class="muted wr-note">Price move since entry, ${pos.open ? 'live' : 'at exit'} · $1 risked</div></div>
+      <div class="muted wr-note">Price move since entry, ${pos.open ? 'live' : 'at exit'} · ${riskUsdFmt()} risked</div></div>
   </div></div>`;
 }
 
@@ -2784,6 +2886,7 @@ function renderArena() {
   <p class="lede">A live view of TailSqueeze's own pipeline — scanner, filter, signal, paper trader, risk and proof log handing off to one another. Every number is the paper-trading simulation from the Proof page, animated here so the hand-offs are visible. No real funds move at any stage.</p>
   <p class="muted">AI Mode is currently <strong>${state.ai.enabled ? 'on' : 'off'}</strong>. ${state.ai.enabled ? 'The Arena trades automatically while this page is open and prices refresh.' : 'Turn it on from the Squeezes page to start the race.'} Switch entries on/off on the <a href="#/strategies">Strategies</a> page.</p>
   ${arenaFreshnessHtml()}
+  ${warStatusHtml()}
   <div class="wr-grid">
     <div class="wr-rail">${warRailHtml(pairs, sig, pos, run, logLines)}</div>
     <div class="wr-main">
@@ -2799,33 +2902,24 @@ function renderArena() {
       </div>
     </div>
   </div>
-  <p class="muted">Cadence: 4H is the hourly CoinGecko scan. Sub-hourly intervals (1m / 3m / 5m / 15m) come from Binance public candles, sampled once a minute while AI Mode is on — no tick-level data is used anywhere. The hand-off advances every 2 seconds; the log shows real scans and real paper trades, newest first.</p>`;
+  <p class="muted">Cadence: 4H is the hourly CoinGecko scan. Sub-hourly intervals (1m / 3m / 5m / 15m) come from Binance public candles, sampled once a minute while AI Mode is on — no tick-level data is used anywhere. Stages light up only when their real step runs — a scan, a filter pass, a confirmed Ready breakout, a paper trade, a risk check on an open trade, a log write. Between events every stage sits idle. The log shows real scans and real paper trades, newest first.</p>`;
 }
 
-/** War-room hand-off ticker (v8.8): once a second, refresh the elapsed
- *  timer; every 2s, advance the active stage (Scanner → Filter →
- *  Signal → Paper trader → Risk → Proof log → back). Updates the DOM
- *  in place on #/arena so the animations never restart. */
+/** War-room ticker (v8.9): once a second, refresh the elapsed timer
+ *  and let an active stage fall back to IDLE when its real event
+ *  ages out (4s). There is NO timed stage cycle any more — stages
+ *  light up only via warEvent() from the real code paths. */
 let warTimer = null;
 function startWarTicker() {
   if (warTimer) return;
-  let tick = 0;
   warTimer = setInterval(() => {
     if ((location.hash || '#/') !== '#/arena') return;
-    tick += 1;
     for (const el of document.querySelectorAll('[data-war-elapsed]')) {
-      el.textContent = tick % 2 === 0 ? `running ${warElapsedLabel()}` : warElapsedLabel();
+      el.textContent = `running ${warElapsedLabel()}`;
     }
-    if (tick % 2 !== 0) return;
-    state.war.stageIdx = (state.war.stageIdx + 1) % WAR_STAGES.length;
-    const stage = WAR_STAGES[state.war.stageIdx];
-    if (stage.id === 'filter') state.war.ruleIdx = (state.war.ruleIdx + 1) % WAR_RULES.length;
-    for (const el of document.querySelectorAll('[data-wr-stage]')) {
-      const active = el.dataset.wrStage === stage.id;
-      el.classList.toggle('wr-active', active);
-    }
-    for (const el of document.querySelectorAll('[data-wr-rule]')) {
-      el.classList.toggle('wr-rule-active', stage.id === 'filter' && Number(el.dataset.wrRule) === state.war.ruleIdx);
+    if (state.war.activeStage && nowMs() >= state.war.activeUntil) {
+      state.war.activeStage = null;
+      render();
     }
   }, 1000);
 }
@@ -2962,7 +3056,7 @@ function renderHome(tab) {
   <section class="hero">
     <h1>${isStocks ? 'Quiet stocks, before they move.' : 'Quiet coins, before they move.'}</h1>
     <p class="lede">${isStocks
-      ? 'The same squeeze check, on tokenised US stocks that live on Solana (xStocks): Tesla, Apple, Nvidia and friends. Same plain-English cards, same $100 play pot. Prices come from CoinGecko.'
+      ? 'The same squeeze check, on tokenised US stocks that live on Solana (xStocks): Tesla, Apple, Nvidia and friends. Same plain-English cards, same ${potUsdFmt()} play pot. Prices come from CoinGecko.'
       : 'TailSqueeze watches the 250 biggest coins (plus what\'s trending) for the quiet-before-the-move pattern, then tells you in plain English what to do — with play money only. Prices come from CoinGecko.'}</p>
     <div class="pot-chip">Your play pot: <strong>$${state.paper.pot.toFixed(2)}</strong> · ${state.paper.open.length} open paper trade(s)</div>
   </section>
@@ -3114,14 +3208,14 @@ function renderCoin(id) {
     <p class="why"><strong>Why this setup:</strong> ${esc(E.whySetup(a))}</p>
     <canvas id="chart" width="860" height="300" aria-label="Price chart with Bollinger bands"></canvas>
     <p class="muted">4-hour candles, last 30 days. The two grey lines are the range the price has been stuck inside — a close outside them is the breakout.</p>
-    <h2>Your plan on a $100 play pot</h2>
+    <h2>Your plan on a ${potUsdFmt()} play pot</h2>
     <div class="plan-grid">
       <div class="plan"><h3>If it goes up</h3>
         <dl><dt>Entry</dt><dd>${E.fmtPrice(a.plan.long.entry)}</dd><dt>Get out if wrong</dt><dd>${E.fmtPrice(a.plan.long.stop)}</dd><dt>Take profit if right</dt><dd>${E.fmtPrice(a.plan.long.target)}</dd></dl>
-        <button class="btn btn-primary" data-trade="${esc(m.id)}" data-dir="up">Paper trade up — risk $1</button></div>
+        <button class="btn btn-primary" data-trade="${esc(m.id)}" data-dir="up">Paper trade up — risk ${riskUsdFmt()}</button></div>
       <div class="plan"><h3>If it goes down</h3>
         <dl><dt>Entry</dt><dd>${E.fmtPrice(a.plan.short.entry)}</dd><dt>Get out if wrong</dt><dd>${E.fmtPrice(a.plan.short.stop)}</dd><dt>Take profit if right</dt><dd>${E.fmtPrice(a.plan.short.target)}</dd></dl>
-        <button class="btn btn-primary" data-trade="${esc(m.id)}" data-dir="down">Paper trade down — risk $1</button></div>
+        <button class="btn btn-primary" data-trade="${esc(m.id)}" data-dir="down">Paper trade down — risk ${riskUsdFmt()}</button></div>
     </div>
     <h2>Swap preview on Solana (Jupiter)</h2>
     ${jHtml}
@@ -3151,20 +3245,20 @@ function renderTrades() {
     return `${d === 'long' ? 'Longs' : 'Shorts'}: ${s.trades} trades, ${s.totalR >= 0 ? '+' : ''}${s.totalR.toFixed(2)}R, ${s.winRate.toFixed(0)}% wins`;
   };
   // Pot-over-trades chart (Dec 3): the pot after each closed trade,
-  // chronological, from the $100 start. One line, no library.
+  // chronological, from the pot start. One line, no library.
   const potChart = (() => {
     const closed = [...state.paper.closed].reverse();
     if (!closed.length) return '<p class="muted">No closed trades yet — the pot chart draws itself as trades close.</p>';
-    const pts = [CFG.paper.potStartUsd];
+    const pts = [paperPotUsd()];
     for (const t of closed) pts.push(pts[pts.length - 1] + (t.pnlUsd || 0));
     const W = 720, H = 160, pad = 36;
-    const lo = Math.min(...pts, CFG.paper.potStartUsd) - 1, hi = Math.max(...pts, CFG.paper.potStartUsd) + 1;
+    const lo = Math.min(...pts, paperPotUsd()) - 1, hi = Math.max(...pts, paperPotUsd()) + 1;
     const x = (i) => pad + (i * (W - 2 * pad)) / Math.max(1, pts.length - 1);
     const y = (v) => H - pad - ((v - lo) / (hi - lo)) * (H - 2 * pad);
     const line = pts.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
     const last = pts[pts.length - 1];
-    return `<svg class="pot-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Play pot after each closed trade: started at $100, now $${last.toFixed(2)}">
-      <line x1="${pad}" y1="${y(100)}" x2="${W - pad}" y2="${y(100)}" class="pot-chart-base" />
+    return `<svg class="pot-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Play pot after each closed trade: started at ${potUsdFmt()}, now $${last.toFixed(2)}">
+      <line x1="${pad}" y1="${y(paperPotUsd())}" x2="${W - pad}" y2="${y(paperPotUsd())}" class="pot-chart-base" />
       <path d="${line}" class="pot-chart-line" fill="none" />
       <circle cx="${x(pts.length - 1)}" cy="${y(last)}" r="4" class="pot-chart-dot" />
       <text x="4" y="${y(hi) + 4}" class="pot-chart-label">$${hi.toFixed(0)}</text>
@@ -3174,7 +3268,7 @@ function renderTrades() {
   })();
   return `
   <h1>My paper trades</h1>
-  <p class="lede">Play money only. Every trade risks $1 of your $100 pot. Targets and stops are checked automatically against live CoinGecko prices.</p>
+  <p class="lede">Play money only. Every trade risks ${riskUsdFmt()} of your ${potUsdFmt()} pot. Targets and stops are checked automatically against live CoinGecko prices.</p>
   <div class="stats">
     <div class="stat"><span>Play pot</span><strong>$${r.pot.toFixed(2)}</strong></div>
     <div class="stat"><span>Closed trades</span><strong>${r.trades}</strong></div>
@@ -3190,7 +3284,7 @@ function renderTrades() {
   <h2>Closed (${state.paper.closed.length})</h2>
   ${state.paper.closed.length ? `<table class="tbl"><thead><tr><th>Coin</th><th>Direction</th><th>How it ended</th><th>Result</th></tr></thead><tbody>${closedRows}</tbody></table>` : '<p class="muted">No closed trades yet.</p>'}
   <p><strong>Direction:</strong> ${dirLine('long')} · ${dirLine('short')}. Fills include 0.07% spread + slippage per fill, so a target pays about +1.94R and a stop about −1.06R — the numbers above are realised, not clean.</p>
-  <p><button class="btn btn-ghost" id="reset-pot">Reset pot to $100 (clears history)</button></p>`;
+  <p><button class="btn btn-ghost" id="reset-pot">Reset pot to ${potUsdFmt()} (clears history)</button></p>`;
 }
 
 function renderHow() {
@@ -3200,8 +3294,8 @@ function renderHow() {
     forms: `<p><strong>1. The price goes quiet.</strong> For days, a coin's price moves less and less — its 4-hour range shrinks into the tightest 20% of the last 50 readings. Bollinger Bands squeeze together around the price. That is the coil: energy building, direction unknown.</p>
       <p><strong>2. The coil has to be real.</strong> The last candle must not be an outlier (range over twice the usual move), the coin must trade over $10M in 24h, and it must actually move (not a stablecoin). Anything failing a guard is listed under "Blocked &amp; skipped" with the reason — never silently dropped.</p>`,
     breaks: `<p><strong>3. A closed candle breaks out.</strong> The setup only becomes Ready when a closed 4-hour candle closes above the coil high (Long) or below the coil low (Short), the previous close was still inside the coil, the break candle is not mostly wick, and volume is at least average where it can be checked. Coiling alone is a watch, never a trade — and a trade without a settled direction is never placed, never defaulted to "up".</p>
-      <p><strong>4. The plan is fixed before the trade.</strong> Entry is the breakout price. The stop sits 1.5× the usual move away (2.0× on wild coins), never tighter than 1.0% of the price, so normal jitter cannot stop it out in the same scan it opened. The target is twice the stop distance. $1 risked on a $100 pot: wrong costs about $1, right makes about $2.</p>`,
-    fails: `<p><strong>5. Most squeezes fail — that is the point of the stop.</strong> A breakout that reverses back inside the coil is a failed breakout: the stop closes it for about −$1.06 (after spread + slippage) and the coin cools down for 3 hours — no instant re-entry on the same wrong read. A breakout that runs hits the target for about +$1.94.</p>
+      <p><strong>4. The plan is fixed before the trade.</strong> Entry is the breakout price. The stop sits 1.5× the usual move away (2.0× on wild coins), never tighter than 1.0% of the price, so normal jitter cannot stop it out in the same scan it opened. The target is twice the stop distance. ${riskUsdFmt()} risked on a ${potUsdFmt()} pot: wrong costs about ${riskUsdFmt()}, right makes about $${(2 * riskPerTradeUsd()).toLocaleString('en-US')}.</p>`,
+    fails: `<p><strong>5. Most squeezes fail — that is the point of the stop.</strong> A breakout that reverses back inside the coil is a failed breakout: the stop closes it for about −$${(1.06 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })} (after spread + slippage) and the coin cools down for 3 hours — no instant re-entry on the same wrong read. A breakout that runs hits the target for about +$${(1.94 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })}.</p>
       <p><strong>6. The market can veto longs.</strong> When Bitcoin is down more than 2% in 24h, long setups are paused (shorts still trade). In the lab the edge earned in selloffs and bled in rallies — see Proof §6 — so the app does not pretend longs work in a falling market.</p>`,
   };
   return `
@@ -3209,7 +3303,7 @@ function renderHow() {
   <ol class="steps">
     <li><strong>Scan.</strong> Every hour we check the 250 biggest coins plus what's trending, using CoinGecko prices (4-hour candles). When a coin's price range shrinks to one of the tightest in the last month, we call it <em>Coiling</em>.</li>
     <li><strong>Confirm the breakout.</strong> A coin only becomes <em>Ready</em> when a closed 4-hour candle breaks out of its coil (above the upper band for a long, below the lower band for a short), on at least average volume where we can check it, and without the break candle being mostly wick. Coins whose last candle is an outlier (range over twice the usual move) or whose 24h volume is under $10M are filtered out, and stops widen to 2.0x ATR on coins whose usual move tops 3% of price, so ordinary noise does not clip a stop.</li>
-    <li><strong>Plan.</strong> Each card shows the entry price, the price where you get out if you're wrong, and the price where you take profit if you're right — on the card, not behind a toggle. On a $100 play pot you risk $1 per trade: wrong costs about $1, right makes about $2. The stop is never tighter than 1.0% of the price.</li>
+    <li><strong>Plan.</strong> Each card shows the entry price, the price where you get out if you're wrong, and the price where you take profit if you're right — on the card, not behind a toggle. On a ${potUsdFmt()} play pot you risk ${riskUsdFmt()} per trade: wrong costs about ${riskUsdFmt()}, right makes about $${(2 * riskPerTradeUsd()).toLocaleString('en-US')}. The stop is never tighter than 1.0% of the price.</li>
     <li><strong>Paper-trade — never with real money.</strong> Tap "Paper trade this" and we track it against live prices. If it hits your target or your stop, it closes itself and goes on your public track record. After a stop-out the coin cools down for 3 hours. Watchlist and paper trades are saved on this device only — there is no wallet and no account. Paper fills include 0.07% spread + slippage per fill, and a trade only closes when the price moves 0.07% past its stop or target, so a target pays about +1.94R and a stop about −1.06R.</li>
     <li><strong>Review.</strong> Your track record is on My Pot; the strategy race is on the Arena; the honest backtest is on Proof. A strategy only becomes a "candidate for live testing" at +2R ahead with 5+ closed trades — and even then, only for more paper testing.</li>
   </ol>
@@ -3229,8 +3323,8 @@ function renderHow() {
   <h2>AI Mode — let the app pick, then watch the race</h2>
   <ol class="steps">
     <li><strong>Turn AI Mode on</strong> (on the Squeezes page). It stays on in this browser until you turn it off.</li>
-    <li><strong>Tap “Run all best trades”.</strong> It shows you the 5 tightest Ready squeezes first — entry, stop and target for each — and only places them when you confirm. Each risks $1 of your $100 play pot. Or switch <strong>Auto-run on</strong> next to it: AI Mode then places the best Ready trades by itself after each scan, with no dialog — paper money only, $1 risk each. With Auto-run off, AI Mode on its own never places a trade.</li>
-    <li><strong>Watch the Arena.</strong> The war room shows the pipeline live — scanner, filter, signal, paper trader, risk and proof log handing off every 2 seconds, with the real backtest (Bollinger 1H: 452 trades, 39.2% wins, +39.2R, PF 1.13) and the live paper record underneath. The same live coins run through every strategy and interval you switched on (see the Strategies page), each with its own $1,000 pot — $10 risked per trade, win about +$19.40, lose about −$10.60 after fill friction. A strategy only gets called a leader when it is at least 2R ahead with at least 5 closed trades — and even then it is only a candidate for more paper testing, never a signal to trade for real.</li>
+    <li><strong>Tap “Run all best trades”.</strong> It shows you the 5 tightest Ready squeezes first — entry, stop and target for each — and only places them when you confirm. Each risks ${riskUsdFmt()} of your ${potUsdFmt()} play pot. Or switch <strong>Auto-run on</strong> next to it: AI Mode then places the best Ready trades by itself after each scan, with no dialog — paper money only, ${riskUsdFmt()} risk each. With Auto-run off, AI Mode on its own never places a trade.</li>
+    <li><strong>Watch the Arena.</strong> The war room shows the pipeline live — scanner, filter, signal, paper trader, risk and proof log lighting up only when their real step runs, with the real backtest (Bollinger 1H: 452 trades, 39.2% wins, +39.2R, PF 1.13) and the live paper record underneath. The same live coins run through every strategy and interval you switched on (see the Strategies page), each with its own ${potUsdFmt()} pot — ${riskUsdFmt()} risked per trade, win about +$${(1.94 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })}, lose about −$${(1.06 * riskPerTradeUsd()).toLocaleString('en-US', { maximumFractionDigits: 0 })} after fill friction. A strategy only gets called a leader when it is at least 2R ahead with at least 5 closed trades — and even then it is only a candidate for more paper testing, never a signal to trade for real.</li>
   </ol>`;
 }
 
@@ -3270,7 +3364,7 @@ function renderProof() {
 
   <div class="proof-callout"><strong>Your paper record vs the backtest — kept separate.</strong>
   The backtest is history (180 days, Binance candles, 1h). Your paper record is live (this browser, CoinGecko prices, 4h scan).
-  Right now your paper record is <strong>${r.trades} closed trades, ${r.wins}W/${r.losses}L, ${r.totalR >= 0 ? '+' : ''}${r.totalR.toFixed(1)}R</strong> on the $100 pot,
+  Right now your paper record is <strong>${r.trades} closed trades, ${r.wins}W/${r.losses}L, ${r.totalR >= 0 ? '+' : ''}${r.totalR.toFixed(1)}R</strong> on the ${potUsdFmt()} pot,
   and the Arena is <strong>${arenaR >= 0 ? '+' : ''}${arenaR.toFixed(1)}R</strong> across the switched-on entries.
   The backtest numbers below are NOT your record — they are what the strategies did in the past, on a different clock, and they do not predict your record.</div>
 
@@ -3407,7 +3501,7 @@ function renderProof() {
   </ul>
   <p class="muted">Sources in the repo: strategy_lab/results.md and walkforward.md (lab), results_high_winrate.md (the 60%+ run) and results_short_tf.md (short intervals). The live app's own paper-trade record is on the My paper trades page — that is the forward test.</p>
   <h2>AI Mode — what it tests</h2>
-  <p>AI Mode does not claim to know the winner. It runs the same live coins through every switched-on strategy and interval, each with its own $1,000 paper pot and the same $10 risk / 1.5x stop / 2x target sizing, and keeps score on the Arena page. In the backtest only Bollinger at 1H won (+39.2R in the Jun–Dec window; +57.0R in the original lab window); RSI (−90.8R) and MACD (−108.9R) lost badly. The Arena exists to find out whether that holds up on live prices — with play money, at 1x, and with no path to a real trade anywhere in the app.</p>`;
+  <p>AI Mode does not claim to know the winner. It runs the same live coins through every switched-on strategy and interval, each with its own ${potUsdFmt()} paper pot and the same ${riskUsdFmt()} risk / 1.5x stop / 2x target sizing, and keeps score on the Arena page. In the backtest only Bollinger at 1H won (+39.2R in the Jun–Dec window; +57.0R in the original lab window); RSI (−90.8R) and MACD (−108.9R) lost badly. The Arena exists to find out whether that holds up on live prices — with play money, at 1x, and with no path to a real trade anywhere in the app.</p>`;
 }
 
 /** The header pot pill (Dec 3 redesign): ONE number, from the same
@@ -3479,8 +3573,8 @@ function showTradeModal(coinId, direction) {
     <p>You are betting <strong>${word}</strong> with play money. This is not a real trade.</p>
     <dl>
       <dt>Entry price</dt><dd>${E.fmtPrice(side.entry)}</dd>
-      <dt>If wrong, you get out at</dt><dd>${E.fmtPrice(side.stop)} — you lose about <strong>$1.00</strong></dd>
-      <dt>If right, you take profit at</dt><dd>${E.fmtPrice(side.target)} — you make about <strong>$2.00</strong></dd>
+      <dt>If wrong, you get out at</dt><dd>${E.fmtPrice(side.stop)} — you lose about <strong>${riskUsdFmt()}</strong></dd>
+      <dt>If right, you take profit at</dt><dd>${E.fmtPrice(side.target)} — you make about <strong>$${(2 * riskPerTradeUsd()).toLocaleString('en-US')}</strong></dd>
       <dt>Size</dt><dd>${side.sizeCoins.toFixed(6)} ${esc(c.meta.symbol)} (about ${E.fmtUsd(side.positionUsd)} of coin)</dd>
     </dl>
     <p class="muted">Your play pot: $${state.paper.pot.toFixed(2)}. The trade closes itself when the live price hits your stop or target.</p>`;
@@ -3492,6 +3586,8 @@ function showTradeModal(coinId, direction) {
   };
   openModal();
 }
+
+let settingsPotArmed = false; // v8.9: first Save with open trades only warns; second Save confirms
 
 function showSettings() {
   $('#modal-title').textContent = 'Settings';
@@ -3510,12 +3606,51 @@ function showSettings() {
         <option value="on" ${state.soundMuted ? '' : 'selected'}>On — beep on open, target and stop</option>
         <option value="off" ${state.soundMuted ? 'selected' : ''}>Off — silent (toasts still show)</option>
       </select></label>
+    <h3>Paper trading size</h3>
+    <p class="muted">Applies to the main pot and every Arena pot. Changing the risk % applies to NEW trades only — open trades keep the risk they opened with. Changing the pot closes the paper session — open trades will be cleared.</p>
+    <label>Paper pot size ($) <input id="paperpot" type="number" min="100" max="1000000" step="100" value="${paperPotUsd()}"></label>
+    <label>Risk per trade (%) <input id="riskpct" type="number" min="1" max="50" step="1" value="${(riskPct() * 100).toFixed(0)}"></label>
+    <p class="muted">Now: ${potUsdFmt()} pot · ${riskUsdFmt()} risked per trade · target +$${(2 * riskPerTradeUsd()).toLocaleString('en-US')} · stop −${riskUsdFmt()}.</p>
+    <p class="settings-warning" id="pot-warning" hidden></p>
     <p><button class="btn btn-ghost" id="clear-cache">Clear cached CoinGecko data</button></p>`;
   $('#modal-confirm').textContent = 'Save';
   $('#modal-confirm').onclick = () => {
     state.settings.apiKey = ($('#apikey') || {}).value || '';
     state.settings.keyKind = ($('#keykind') || {}).value || 'demo';
     state.soundMuted = (($('#soundpref') || {}).value || 'on') === 'off';
+    // v8.9: pot + risk% from Settings, clamped to the limits.
+    const newPot = Math.min(1000000, Math.max(100, Math.round(Number((($('#paperpot') || {}).value) || paperPotUsd()))));
+    const newRisk = Math.min(0.50, Math.max(0.01, Number((($('#riskpct') || {}).value) || riskPct() * 100) / 100));
+    const potChanged = newPot !== paperPotUsd();
+    const openTrades = state.paper.open.length + arenaOpenCount();
+    // A pot change must never silently revalue open trades: with
+    // trades open, the first Save only shows the warning and arms
+    // the confirm — the second Save applies it and clears the session.
+    if (potChanged && openTrades > 0 && !settingsPotArmed) {
+      const warn = $('#pot-warning');
+      if (warn) {
+        warn.hidden = false;
+        warn.textContent = `Changing the pot closes the paper session — open trades will be cleared (${openTrades} open now). Closed-trade history from the old pot is cleared too. Tap Save again to confirm, or close to keep everything.`;
+      }
+      $('#modal-confirm').textContent = 'Clear trades and change pot';
+      settingsPotArmed = true;
+      return;
+    }
+    settingsPotArmed = false;
+    state.settings.paperPotUsd = newPot;
+    state.settings.riskPct = newRisk;
+    if (potChanged) {
+      // New session at the new pot: clear every paper + Arena trade
+      // (open and closed) so no old sizing ever mixes into the new P&L.
+      state.paper = { pot: newPot, open: [], closed: [], sizing: 'v8.9' };
+      ensureRiskState(state.paper, newPot);
+      for (const p of Object.values(state.arena.pots)) {
+        p.pot = newPot; p.open = []; p.closed = [];
+        ensureRiskState(p, newPot);
+      }
+      savePaper(); saveArena();
+    }
+    applyPaperSizing();
     storeSet('ts_sound_muted', state.soundMuted);
     storeSet('ts_settings', state.settings);
     closeModal();
@@ -3740,7 +3875,8 @@ document.addEventListener('click', async (e) => {
     }
   } else if (t.id === 'scan-btn') runLiveScan();
   else if (t.id === 'scan-stocks-btn') runStockScan();
-  else if (t.id === 'reset-pot') { if (confirm('Reset your play pot to $100 and clear all paper-trade history?')) resetPaperPot(); }
+  else if (t.id === 'reset-pot') { if (confirm('Reset your play pot to ' + potUsdFmt() + ' and clear all paper-trade history?')) resetPaperPot(); }
+  else if (t.id === 'reset-note-dismiss') { storeSet('ts_v89_reset_note', false); render(); }
   else if (t.id === 'ai-toggle-btn') {
     state.ai.enabled = !state.ai.enabled;
     storeSet('ts_ai_mode', state.ai.enabled);
@@ -3798,7 +3934,7 @@ async function init() {
     state.settings.keyKind = 'demo';
   }
   render();
-  startWarTicker(); // v8.8: the war-room hand-off advances every 2s
+  startWarTicker(); // v8.9: elapsed timer + stage idle-out only, no cycle
   await loadSampleSnapshot(); // instant, real CoinGecko data from Dec 2
   render();
   // Build order: squeezes first, then stocks in the background.

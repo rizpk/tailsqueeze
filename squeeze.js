@@ -6,8 +6,9 @@
  *   Bollinger (20, 2.0) on closes; bandwidth = (upper - lower) / middle.
  *   Squeeze = current bandwidth in the lowest 20% of the last 50 bandwidths.
  *   Stop = 1.5x ATR(14) (true range from OHLC); target = 2x the stop distance.
- *   1% risk per trade at 1x. On a $100 paper pot that is $1 risked per trade:
- *   wrong = about -$1 (-1R), right = about +$2 (+2R).
+ *   1% risk per trade at 1x in the lab. In the app, the risk per trade
+ *   comes from Settings (default $10,000 pot, 10% risk = $1,000 risked):
+ *   wrong = about -1R, right = about +2R.
  *
  * Live scanner uses CoinGecko /coins/{id}/ohlc days=30 -> 180 candles at 4h.
  * The strategy lab backtest used 1h Binance candles. Same formula, different
@@ -29,7 +30,8 @@
   const ATR_PERIOD = 14;
   const SL_ATR = 1.5;
   const TP_MULT = 2.0; // target = 2x stop distance
-  const RISK_PER_TRADE_USD = 1.0; // 1% of the $100 paper pot
+  let RISK_PER_TRADE_USD = 1.0; // default 1% of the $100 paper pot — the app overrides it from Settings (v8.9: $10,000 pot, 10% risk = $1,000)
+  function setRiskPerTradeUsd(v) { if (v > 0 && isFinite(v)) RISK_PER_TRADE_USD = v; }
   const MIN_CANDLES = BB_PERIOD + SQUEEZE_WINDOW; // 70
   // Bug fix (Dec 3 screenshot review): a stop must never sit inside
   // normal price jitter. The stop distance is at least 1.5x ATR AND
@@ -163,7 +165,7 @@
    * Stops are widened by local volatility (review, Dec 2): 1.5x ATR
    * normally, 2.0x ATR when ATR/price tops 3%, and never tighter than
    * the last candle's range — ordinary noise must not clip a stop.
-   * The $1 risk never changes; the position size shrinks instead.
+   * The risk per trade never changes; the position size shrinks instead.
    */
   function analyse(candles, opts) {
     if (!Array.isArray(candles) || candles.length < MIN_CANDLES) {
@@ -203,7 +205,7 @@
       ? atrs[atrs.length - 1]
       : atrFromCloses(closes, ATR_PERIOD);
     if (atr == null || atr <= 0) return { ok: false, reason: 'no-atr', candles: clean.length };
-    // Stablecoins barely move: a $1 risk would imply an absurd position
+    // Stablecoins barely move: the risk per trade would imply an absurd position
     // size. Exclude anything whose daily-scale move is under 0.05% of price.
     if (atr / last.close < 0.0005) {
       return { ok: false, reason: 'too-stable', candles: clean.length };
@@ -292,7 +294,7 @@
         target: last.lower - TP_MULT * stopDist,
       },
     };
-    // Position size for $1 risk: coins = $1 / stop distance per coin.
+    // Position size for the current risk: coins = risk / stop distance per coin.
     for (const side of ['long', 'short']) {
       const p = plan[side];
       p.sizeCoins = RISK_PER_TRADE_USD / stopDist;
@@ -459,7 +461,7 @@
   /*     coin with no direction is skipped, never defaulted to "up").    */
   /*  2. Strategy Arena: the same live candles run through all six      */
   /*     strategy-lab strategies in parallel. Every strategy uses the    */
-  /*     SAME arena sizing — $1 risked, 1.5x ATR stop, target 2x the     */
+  /*     SAME arena sizing — the Settings risk, 1.5x ATR stop, target  */
   /*     stop — so the live arena is a fair race, NOT a replay of the    */
   /*     backtest (which used each strategy's own exits). The backtest   */
   /*     baselines are shown next to the live numbers for comparison.    */
@@ -565,7 +567,7 @@
   }
 
   /** Arena plan for non-Bollinger strategies: entry = last close,
-   *  stop 1.5x ATR away, target 2x the stop distance. Same $1 risk.
+   *  stop 1.5x ATR away, target 2x the stop distance. Same Settings risk.
    *  The Dec 3 stop floor applies here too. */
   function arenaPlan(price, atr, direction) {
     return arenaPlanCustom(price, atr, direction, SL_ATR, TP_MULT);
@@ -1225,7 +1227,7 @@
   /* consecutiveLosses, cooldownUntilMs }. All times are ms timestamps. */
   /* ------------------------------------------------------------------ */
   const RISK = {
-    riskPct: 0.01,            // default 1% per trade (spec: 0.5–1.0%)
+    riskPct: 0.01,            // default 1% per trade — the app overrides it from Settings (v8.9: 10%)
     maxDailyLossPct: 0.03,    // halt new entries for 24h past 3% daily loss
     cooldownLosses: 4,        // pause after 4 consecutive losses
     cooldownMinutes: 60,
@@ -1255,7 +1257,7 @@
   function riskGate(risk, nowMs) {
     if (!risk) return { allowed: true, reason: null };
     if (risk.halted || risk.dayLossUsd > RISK.maxDailyLossPct * risk.dayStartEquity) {
-      return { allowed: false, reason: 'Daily loss limit hit — no new trades until tomorrow (3% of the day\'s starting pot).' };
+      return { allowed: false, reason: 'Daily loss limit hit — no new trades until tomorrow (' + (RISK.maxDailyLossPct * 100).toFixed(0) + '% of the day\'s starting pot).' };
     }
     if (nowMs < (risk.cooldownUntilMs || 0)) {
       const mins = Math.ceil(((risk.cooldownUntilMs || 0) - nowMs) / 60000);
@@ -1300,7 +1302,7 @@
 
   return {
     BB_PERIOD, BB_MULT, SQUEEZE_WINDOW, SQUEEZE_PCT, ATR_PERIOD,
-    SL_ATR, TP_MULT, RISK_PER_TRADE_USD, MIN_CANDLES,
+    SL_ATR, TP_MULT, MIN_CANDLES,
     MIN_STOP_PCT, COOLDOWN_MS, BTC_TREND_PAUSE_PCT,
     minStopDistance, btcTrendBlocks,
     sma, stddev, atrSeries, atrFromCloses, percentileRank,
@@ -1312,6 +1314,7 @@
     dataFreshness, formatAge,
     arenaStats, arenaLeader, arenaRecommend, biasVerdict,
     largeTrades, dashboardFunnel, whaleTapeStats,
+    get RISK_PER_TRADE_USD() { return RISK_PER_TRADE_USD; }, setRiskPerTradeUsd,
     RISK, positionSize, freshRiskState, riskGate, riskOnClose, leverageCap, visibleRows,
   };
 });

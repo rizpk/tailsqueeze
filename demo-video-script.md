@@ -1,6 +1,6 @@
 # Demo video script — TailSqueeze v8.4 (≤ 3:00, one take per section)
 
-**RE-RECORD (v8.8, Dec 4): the v7 video (2:53) is now four versions behind. v8.8 opens on the Squeezes tab (Portfolio/wallet is gone — no wallet section anywhere in the app), and the Arena is now the war room. New Arena beat (1:25–1:55): the pipeline hands off every 2 seconds — Scanner → Filter → Signal → Paper trader → Risk → Proof log — wait for the dot to travel the flow strip on camera; point at the Filter rules (five say "not checked" honestly) and the real backtest strip (452 trades, 39.2% wins, +39.2R, PF 1.13). The video opens on Squeezes (0:00–0:30): the 9-checks strip, the scan funnel, the market regime banner. Everything after that follows the v7 script, shifted ~30s; keep the total ≤ 3:00 by trimming the three-tabs pass to a quick mention. The footer shows v8.8 — point at it once so what you're watching is checkable against the repo.**
+**RE-RECORD (v8.9, Dec 4): the v7 video (2:53) is now five versions behind. v8.9 opens on the Squeezes tab (Portfolio/wallet is gone — no wallet section anywhere in the app), and the Arena is now the war room. New Arena beat (1:25–1:55): the pipeline lights up ONLY when its real step runs — Scanner → Filter → Signal → Paper trader → Risk → Proof log — run a live scan on camera and watch Scanner, then Filter, then Signal light up for real; place a paper trade and watch Paper trader fire the burst; between events every stage sits idle and the status line says so. Point at the Filter rules (five say "not checked" honestly) and the real backtest strip (452 trades, 39.2% wins, +39.2R, PF 1.13). Money math is now a $10,000 play pot with $1,000 risked per trade (target +$2,000, stop −$1,000) — say the numbers out loud, and show the Settings fields (Paper pot size / Risk per trade) once. The video opens on Squeezes (0:00–0:30): the 9-checks strip, the scan funnel, the market regime banner. Everything after that follows the v7 script, shifted ~30s; keep the total ≤ 3:00 by trimming the three-tabs pass to a quick mention. The footer shows v8.9 — point at it once so what you're watching is checkable against the repo.**
 
 Record the live deployed app (not localhost) in a real browser, **dark
 obsidian theme (default)** — the dark terminal look is the point; the
@@ -53,8 +53,8 @@ active" — instead of a silent re-entry).
 
 ## 0:55–1:25 — A card + AI Mode: one tap, five trades (with sound + toasts)
 > "A card leads with the plain-English outcome — the tightest quiet
-> spell in twenty-eight days, one dollar risked for a two-dollar
-> target on a hundred-dollar play pot. Tap the card and the detail
+> spell in twenty-eight days, one thousand dollars risked for a two-thousand-dollar
+> target on a ten-thousand-dollar play pot. Tap the card and the detail
 > page shows the exact entry, stop and target, and this bar is the
 > payoff: drag across it and it shows you what you lose if you're
 > wrong and what you make if you're right, before you tap anything. And this meter
@@ -66,9 +66,9 @@ from stop to target — then tap the card to open its detail page
 with the Entry/Stop/Target boxes.
 > "Now the fun part. AI Mode picks the five tightest confirmed
 > breakouts and paper-trades all of them at once — but first it shows
-> you the deal: five dollars at risk, the most you can lose, the most
+> you the deal: five thousand dollars at risk, the most you can lose, the most
 > you can make, and it flags it if all five picks are really the same
-> bet in disguise. One dollar risked on each, stops and targets
+> bet in disguise. One thousand dollars risked on each, stops and targets
 > already set. Play money only — nothing here ever touches a real
 > account. And when a trade opens, or hits its target, or hits its
 > stop, you hear it — and you see it: green for a win, red for a
@@ -83,7 +83,7 @@ the floating delta badge next to the pot.
 
 ## 1:25–1:55 — The Arena + Strategies Live (show the race, then the matrix)
 > "And while those run, the Arena races every strategy you switched
-> on against each other — each with its own thousand-dollar play pot,
+> on against each other — each with its own ten-thousand-dollar play pot,
 > ranked by expectancy, not by win rate, because win rate lies. This
 > is the new part: Strategies Live — every strategy, every coin it's
 > actually trading right now, entry, stop, target, open profit in
@@ -96,14 +96,14 @@ the floating delta badge next to the pot.
 > short-timeframe spec — mean reversion, squeeze breakout, VWAP
 > pullback, and a funding fade that needs exchange data we don't
 > have, so that one never trades and the app says so. And every
-> strategy runs under one risk engine: one percent risked per trade,
-> and it stops you for the day if you lose three percent. Oh — and
+> strategy runs under one risk engine: ten percent risked per trade,
+> and it stops you for the day if you lose thirty percent. Oh — and
 > the app only ever recommends a strategy for live testing when it
 > has five closed trades, positive R and a profit factor over one.
 > The strategy with the most wins but losing money gets named as NOT
 > recommended. Never the other way round."
 
-Show: the Arena war room — the pipeline handing off every 2 seconds (wait for the dot to travel the flow strip), the Filter rules and the Signal gauge, then the Stats card with the real backtest (452 trades, 39.2% wins, +39.2R) and the proof log; prices refresh every 12 seconds and flash green ▲ on an up tick, red ▼ on a down tick.
+Show: the Arena war room — run a live scan and watch Scanner → Filter → Signal light up for real (the dot travels the flow strip only on a real hand-off), the Filter rules and the Signal gauge, then the Stats card with the real backtest (452 trades, 39.2% wins, +39.2R) and the proof log; prices refresh every 12 seconds and flash green ▲ on an up tick, red ▼ on a down tick.
 Then the Strategies page toggles.
 
 ## 1:55–2:30 — The three tabs (quick pass)

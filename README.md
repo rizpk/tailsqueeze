@@ -9,13 +9,13 @@ paper trading only — no real money, ever, in this version.
 
 | Tab | What it does | Data |
 |---|---|---|
-| **Squeezes** (home) | Bollinger squeeze scanner on the 250 biggest coins + trending long-tail coins. 3 states only: **Coiling / Ready to move / Cooling off**. Each card: price, what usually happens next, entry, "if wrong you lose about $1", "if right you make about $2" on a $100 play pot. | CoinGecko `/coins/markets`, `/search/trending`, `/coins/{id}/ohlc` |
-| **AI Arena** | War room: the pipeline live — scanner, filter, signal, paper trader, risk and proof log handing off every 2 seconds, with the real backtest and the live paper record underneath. No wallet, no real money. | Current scan + paper pot + Bollinger backtest (452 trades, 39.2% wins, +39.2R, PF 1.13) |
+| **Squeezes** (home) | Bollinger squeeze scanner on the 250 biggest coins + trending long-tail coins. 3 states only: **Coiling / Ready to move / Cooling off**. Each card: price, what usually happens next, entry, "if wrong you lose about $1,000", "if right you make about $2,000" on a $10,000 play pot. | CoinGecko `/coins/markets`, `/search/trending`, `/coins/{id}/ohlc` |
+| **AI Arena** | War room: the pipeline live — scanner, filter, signal, paper trader, risk and proof log lighting up only when their real step runs (no timed cycle), with the real backtest and the live paper record underneath. No wallet, no real money. | Current scan + paper pot + Bollinger backtest (452 trades, 39.2% wins, +39.2R, PF 1.13) |
 | **Proof** | The honest scoreboard: every strategy's backtest, caveats included. No strategy here wins 60%+. | Strategy lab, Binance candles, 180 days |
 | **Stocks** | Same squeeze engine, same cards, on tokenised US stocks that live on Solana (BackedFi xStocks: Tesla, Apple, Nvidia, SP500, Gold…). | CoinGecko `/coins/markets?category=xstocks-ecosystem`, `/coins/{id}/ohlc` |
 | **Fresh** | Brand-new Solana launches (GeckoTerminal new pools) + trending coins, with **3 safety flags up front**: Liquidity (pooled money), Top holders (top-10 share via Solana RPC), Volume (24h trading + volume/market-cap sanity). Flags are a smell test, never a fake Pass — a check that cannot run shows **Unknown**. | GeckoTerminal new pools + token, Solana RPC `getTokenLargestAccounts`, CoinGecko markets |
 
-Shared across tabs: the same Bollinger engine, the same $100 paper
+Shared across tabs: the same Bollinger engine, the same $10,000 paper
 pot with automatic TP/SL tracking (saved on this device only — no wallet,
 no account), and the same read-only Jupiter swap preview.
 
@@ -35,14 +35,14 @@ dragging this folder into Netlify Drop, or `vercel` as a static site.
 The home page is now a live dashboard (light terminal by default, Dark Slate
 toggle in the header restores the earlier locked scheme):
 
-- **Hero:** paper balance ($100 pot) with multiplier (× from $100) and win/loss
+- **Hero:** paper balance ($10,000 pot) with multiplier (× from $10,000) and win/loss
   record, live session clock, and a scan funnel that counts up —
   scanned → filtered → picked → blocked — from the real scan.
 - **9 checks, one pipeline:** a strip of **9 named checks**, each with a
   live micro-stat computed from real app state:
   Squeeze Scout (Ready count), Volume Spike (24h volume, stablecoins
   excluded), Whale Exit (large sells), Holder Flow, Liquidity Gate, Fresh
-  Scout, Smart Money (large buys), Sizer ($1 risked), Executor (paper
+  Scout, Smart Money (large buys), Sizer ($1,000 risked), Executor (paper
   trades placed). Nine checks, not anyone else's agent count.
 - **Ticker strip:** top coins with live price + 24h % from CoinGecko.
 - **Featured chart:** candlestick chart (CoinGecko OHLC) for the first Ready
@@ -70,17 +70,16 @@ AI Mode is off by default. Turn it on from the Squeezes home page.
 
 - **“Run all best trades”** picks the 5 tightest **Ready** squeezes (lowest
   Bollinger bandwidth percentile), shows you all 5 — entry, stop, target,
-  $1 risked each — and only places them when you confirm. Skips are
+  $1,000 risked each — and only places them when you confirm. Skips are
   reported, with the reason (already open, 10-trade cap). Never picks a
   Cooling-off coin, a stablecoin, or a trade without a real stop/target.
 - **Strategy Arena** (`#/arena`, also in the nav) runs the same live coins
   through every switched-on strategy **× interval** at once, each with its
-  own **$1,000 paper pot** (the $100-to-$1,000 tournament goal — risk stays
-  1% per trade, so **$10 risked, win +$20, lose −$10**). The $100 Squeezes
-  home pot is unchanged for normal users. Strategies: Bollinger squeeze,
+  own **$10,000 paper pot** — risk is 10% per trade, so **$1,000 risked, win +$2,000, lose −$1,000**. The $10,000 Squeezes
+  home pot is the same pot. Strategies: Bollinger squeeze,
   Donchian breakout, EMA trend, RSI mean reversion, MACD momentum, Range
   bounce. Intervals: 1m / 5m / 15m / 1H / 4H. Same sizing for everyone —
-  $10 risked, 1.5x ATR stop, target 2x the stop — so the race is fair.
+  $1,000 risked, 1.5x ATR stop, target 2x the stop — so the race is fair.
   That is NOT the backtest: the backtest used each strategy's own exits.
   The leaderboard is sorted by live total R and shows the backtest baseline
   next to it (Bollinger at 1H +39.2R / PF 1.13 was the only winner; RSI
@@ -197,7 +196,7 @@ honestly.
 Bollinger (20, 2.0) on 4-hour candles; bandwidth = (upper − lower) / middle;
 **squeeze = bandwidth in the lowest 20% of the last 50 periods**; stop =
 1.5× ATR(14); target = 2× the stop distance; 1% risk per trade at 1x.
-On the $100 paper pot that is $1 risked: wrong ≈ −$1 (−1R), right ≈ +$2 (+2R).
+On the $10,000 paper pot that is $1,000 risked: wrong ≈ −$1,000 (−1R), right ≈ +$2,000 (+2R).
 
 Backtest (strategy lab, 1h Binance candles, **5 Jun – 2 Dec 2026**, 6 coins,
 462 trades): **+39.2R, profit factor 1.13, +0.085R/trade, win rate 39.2%** —
@@ -260,16 +259,16 @@ Never commit a key — see `.env.example`.
 4. **AI Mode "Run all best trades".** (a) **Correlation guard** —
    greedy cap at 0.7 on the top picks' return correlation, flagged in
    the confirm sheet. (b) **Confirmation summary BEFORE placing:**
-   total capital at risk ($5 of $100), max loss if all 5 stop out
-   (about −$5.30 with friction), expected payout if all 5 hit target
-   (about +$9.70), expected wins 2.025 at the 40.5% lab win rate.
+   total capital at risk ($5,000 of $10,000), max loss if all 5 stop out
+   (about −$5,300 with friction), expected payout if all 5 hit target
+   (about +$9,700), expected wins 2.025 at the 40.5% lab win rate.
    (c) **Dedup:** never a second trade for the same coin+direction
    while one is open — the button reads "Already open".
 5. **Paper fill friction, everywhere, one number: 0.07% per fill**
    (0.05% taker + 0.02% slippage). Trigger lines sit 0.07% past the
    stop/target, so a price that merely touches the line and reverses
    does not count. A target pays about +1.94R and a stop about −1.06R
-   on $1 risked ($10 risked in the Arena: about +$19.40 / −$10.60).
+   on $1,000 risked (about +$1,940 / −$1,060).
    Applied identically in the main pot and every Arena pot.
 6. **Proof — direction / regime stats.** Every trade is labelled
    Long vs Short / breakout vs breakdown. Proof §6 shows the lab
@@ -351,8 +350,8 @@ Never commit a key — see `.env.example`.
   (`$96.00 · −4R · 1W/6L · Paper Only` — values from real state),
   synced with the live feed and the Executor.
 - **Progressive disclosure:** cards lead with plain-English
-  outcomes ("Tightest quiet spell in 28 days", "$1 risk → $2 target
-  on a $100 play pot"), exact Entry/Stop/Target on the card, and a
+  outcomes ("Tightest quiet spell in 28 days", "$1,000 risk → $2,000 target
+  on a $10,000 play pot"), exact Entry/Stop/Target on the card, and a
   toggle for indicator/ATR details.
 - **Signature motion (spring/ease-out 200–380ms, purposeful only,
   `prefers-reduced-motion` respected):** spring-compression meter
@@ -521,6 +520,9 @@ previous summary is now carried across). Verified locally: node tests
 6/6, `tests/live-audit.py` 28/28 against the local tree
 (`TS_AUDIT_BASE=file://…`), new `tests/v6-smoke.py` 10/10 in real
 Chromium (stubbed transport). Full list in STATUS.md.
+
+## v8.9 — Dec 4: event-driven war room + $10,000 pot / 10% risk + Settings sizing (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
+Riz's two decisions (16:54–16:55 PKT): (1) the Arena war room no longer cycles stages on a 2s timer — each stage lights up ONLY when its real step runs (Scanner while a scan runs, Filter when the 9-check results land, Signal when a Ready breakout confirms, Paper trader + burst when a paper trade is actually placed, Risk while an open trade is managed on the 12s refresh, Proof log when a real log line is written); between events all stages sit IDLE with the line "Waiting for the next scan — stages light up when their real step runs" plus a last-event line naming the most recent real event + time. The travelling dot moves only on a real hand-off. Layout, colours, cards and real-data wiring unchanged. (2) Money math: paper pot $100 → **$10,000**, risk 1% → **10% = $1,000 per trade**, TP +$2,000 / SL −$1,000, payoff bar anchors and every $1/$100 string updated (tests assert none remain). Old saved paper state migrates cleanly on load (pots reset to $10,000, old $1 trades cleared) with a one-line note on the Squeezes home. (3) Settings now has **Paper pot size ($)** (default 10000, min 100, max 1000000) and **Risk per trade (%)** (default 10, min 1, max 50), stored in localStorage and applied live on save; a pot change with open trades shows the plain warning "Changing the pot closes the paper session — open trades will be cleared" and only applies on a second confirming Save; a risk-% change applies to NEW trades only and says so. The daily-loss halt scales to 3× the risk% (30% at the 10% default) so the first $1,000 loss does not trip it. Backtest copy ("1% risk per trade" in the lab) is untouched — that is lab methodology, not app sizing. `tests/v89-smoke.py` covers idle stages, scan → filter → signal, trade burst, $10,000/$1,000/+$2,000, no old copy, and both Settings fields.
 
 ## v8.8 — Dec 4: AI Arena war room + Portfolio/wallet REMOVED (built, verified, NOT deployed yet — ready for Riz to upload / git-push)
 

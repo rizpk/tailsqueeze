@@ -185,7 +185,7 @@ window.TailSqueezeConfig = {
     { id: 'liquidity-gate', name: 'Liquidity Gate', plain: 'Blocks thin pools', icon: '◆' },
     { id: 'fresh-scout', name: 'Fresh Scout', plain: 'Sees new Solana pools', icon: '◎' },
     { id: 'smart-money', name: 'Smart Money', plain: 'Counts large buys', icon: '⬢' },
-    { id: 'sizer', name: 'Sizer', plain: 'Risks $1 per trade', icon: '▤' },
+    { id: 'sizer', name: 'Sizer', plain: 'Risks 10% of the pot per trade', icon: '▤' },
     { id: 'executor', name: 'Executor', plain: 'Places paper trades', icon: '⚡' },
   ],
 
@@ -203,9 +203,12 @@ window.TailSqueezeConfig = {
     labWinnerSameWindow: { name: 'Bollinger squeeze, TP 2R (1h, Jun–Dec window)', trades: null, winRate: null, totalR: 3.5, expR: null, pf: null },
   },
 
+  // v8.9: $10,000 paper pot, 10% risk per trade = $1,000 risked.
+  // Both are changeable in Settings (pot $100–$1,000,000, risk 1–50%)
+  // and stored in the browser; these are the defaults only.
   paper: {
-    potStartUsd: 100,
-    riskPerTradeUsd: 1, // 1% of the $100 pot, 1x, no leverage
+    potStartUsd: 10000,
+    riskPerTradeUsd: 1000, // 10% of the $10,000 pot, 1x, no leverage
   },
 
   // AI Mode: one-tap top picks + Strategy Arena (paper only, 1x).
@@ -214,11 +217,10 @@ window.TailSqueezeConfig = {
     maxOpenPerStrategy: 5, // arena: at most this many open trades per pot
     leaderMinTrades: 5,   // a leader needs at least this many closed trades
     leaderMarginR: 2,     // ...and at least this much R ahead of 2nd place
-    // Arena pots: $1,000 each (10x the $100 home pot — the $100-to-$1,000
-    // tournament goal). Risk stays 1% per trade, so $10 risked, +$20 on a win.
-    // The $100 Squeezes home pot is unchanged for normal users.
-    potStartUsd: 1000,
-    riskPerTradeUsd: 10,
+    // Arena pots: $10,000 each, same sizing as the home pot (v8.9).
+    // Risk is 10% per trade, so $1,000 risked, +$2,000 on a win.
+    potStartUsd: 10000,
+    riskPerTradeUsd: 1000,
     // Intervals in the Strategies menu. 4H is the live CoinGecko scanner;
     // 1H is the backtest timeframe; 1m/3m/5m/15m use Binance public klines
     // (CoinGecko's free /ohlc only gives 4-hour candles) for the 6 lab
